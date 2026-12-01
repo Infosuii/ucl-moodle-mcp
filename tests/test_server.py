@@ -86,6 +86,37 @@ class MaterialsTests(unittest.TestCase):
         self.assertEqual([r["title"] for r in first["matches"] + second["matches"]], ["Week 1 lab", "C notes"])
         self.assertIsNone(second["next_offset"])
 
+    def test_default_week_search_stops_at_index_results(self):
+        with patch.object(server, "get", side_effect=[
+            [self.course], {"materials": self.items, "warnings": []},
+        ]) as get:
+            result = server.search_materials("week 10", 42)
+        self.assertEqual(result["total"], 1)
+        self.assertFalse(result["deep"])
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_args.kwargs, {"course_id": 42, "deep": False})
+
+    def test_default_filename_search_checks_attachments_after_an_index_miss(self):
+        attached = {"title": "Lab guide", "filename": "Lab guide.pdf", "kind": "file"}
+        with patch.object(server, "get", side_effect=[
+            [self.course], {"materials": self.items, "warnings": []},
+            {"materials": [attached], "warnings": []},
+        ]) as get:
+            result = server.search_materials("Lab guide.pdf", 42)
+        self.assertEqual(result["matches"][0]["filename"], attached["filename"])
+        self.assertTrue(result["deep"])
+        self.assertEqual(get.call_args.kwargs, {"course_id": 42, "deep": True, "target_filename": "Lab guide.pdf"})
+
+    def test_explicit_search_modes_do_not_fall_back_or_stop_early(self):
+        for deep in (True, False):
+            with self.subTest(deep=deep), patch.object(server, "get", side_effect=[
+                [self.course], {"materials": self.items, "warnings": []},
+            ]) as get:
+                result = server.search_materials("Lab guide.pdf", 42, deep=deep)
+            self.assertEqual(result["total"], 0)
+            self.assertEqual(result["deep"], deep)
+            self.assertEqual(get.call_args.kwargs, {"course_id": 42, "deep": deep})
+
     def test_partial_scans_are_reported_and_not_cached(self):
         partial = {"materials": self.items, "warnings": ["Some sections could not be loaded."]}
         with patch.object(server, "chrome_call", return_value=partial) as call:

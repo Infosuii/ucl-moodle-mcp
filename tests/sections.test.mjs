@@ -6,7 +6,7 @@ const project = `${course}&section=4`;
 const week = `${course}&section=8`;
 const resource = { title: "Lab notes", kind: "resource", url: "https://moodle.ucl.ac.uk/mod/resource/view.php?id=24" };
 
-async function scan(t, pages, { stalled = new Set(), stalledParser, state, deep = false } = {}) {
+async function scan(t, pages, { stalled = new Set(), stalledParser, state, deep = false, targetFilename } = {}) {
   const fetched = [];
   let connect;
   let receive;
@@ -58,7 +58,7 @@ async function scan(t, pages, { stalled = new Set(), stalledParser, state, deep 
   connect();
   const reply = await new Promise((resolve) => {
     finish = resolve;
-    receive({ id: "sections", op: "materials", args: { course_id: 17, deep } });
+    receive({ id: "sections", op: "materials", args: { course_id: 17, deep, target_filename: targetFilename } });
   });
   return { result: reply.result, fetched };
 }
@@ -138,4 +138,30 @@ test("deep scans find indexed folder files before visiting section pages", { tim
   assert.deepEqual(result.materials[1], { ...file, activity: "Lab folder", section: "Week 8" });
   assert.ok(result.materials.some((item) => item.url === inline.url));
   assert.deepEqual(result.warnings, []);
+});
+
+test("an exact filename lookup can finish without waiting for unrelated pages", { timeout: 2000 }, async (t) => {
+  const folder = "https://moodle.ucl.ac.uk/mod/folder/view.php?id=72";
+  const other = "https://moodle.ucl.ac.uk/mod/page/view.php?id=81";
+  const file = { title: "Lab guide", kind: "file", filename: "Lab Guide.pdf",
+    url: "https://moodle.ucl.ac.uk/pluginfile.php/5/mod_folder/content/0/Lab%20Guide.pdf" };
+  const pages = new Map([
+    [course, { sections: [week], materials: [] }],
+    [folder, { sections: [], chapters: [], materials: [file] }],
+    [other, null],
+  ]);
+  const state = {
+    course: { id: 17 },
+    section: [{ id: 32, title: "Week 8", sectionurl: week }],
+    cm: [
+      { uservisible: true, sectionid: 32, name: "Unresponsive activity", url: other },
+      { uservisible: true, sectionid: 32, name: "Lab folder", url: folder },
+    ],
+  };
+  const { result, fetched } = await scan(t, pages, {
+    state, deep: true, targetFilename: "lab guide.PDF", stalled: new Set([other]),
+  });
+  assert.deepEqual(fetched, [course, "course index", folder, other]);
+  assert.ok(result.materials.some((item) => item.url === file.url));
+  assert.deepEqual(result.warnings, ["Found the requested filename. Use deep=True to check every activity for other copies."]);
 });

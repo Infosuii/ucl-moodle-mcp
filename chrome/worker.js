@@ -247,7 +247,7 @@ async function courseIndex(courseId, signal, sesskey) {
   }
 }
 
-async function materials(courseId, deep, signal) {
+async function materials(courseId, deep, signal, targetFilename) {
   if (!positiveInt(courseId)) throw new Error("Supply a positive Moodle course ID.");
   const main = ORIGIN + "/course/view.php?id=" + courseId;
   const requestSignal = pageSignal(signal);
@@ -255,10 +255,9 @@ async function materials(courseId, deep, signal) {
   const first = await parseWithTimeout(input, requestSignal);
   const index = await courseIndex(courseId, signal, sessionKey(input.html));
   const found = new Map(index?.materials);
-  for (const item of first.materials) {
-    if (!found.has(item.url)) found.set(item.url, item);
-  }
-  if (index && !deep) return { materials: [...found.values()], warnings: [] };
+  const target = typeof targetFilename === "string" ? targetFilename.normalize("NFKC").toLowerCase() : "";
+  const exactFile = new AbortController();
+  const scanSignal = target ? AbortSignal.any([signal, exactFile.signal]) : signal;
   const sections = [];
   const seenSections = new Set([main, input.base]);
   const seenActivities = new Set();
@@ -288,22 +287,28 @@ async function materials(courseId, deep, signal) {
           ...(parent && { activity: parent.title }),
         });
       }
+      if (target && item.kind === "file" && item.filename?.normalize("NFKC").toLowerCase() === target) {
+        exactFile.abort();
+      }
     }
   }
+
+  add(first.materials);
+  if (index && !deep) return { materials: [...found.values()], warnings: [] };
 
   async function scanAttachments() {
     const pages = [...found.values()]
       .filter((item) => !seenActivities.has(item.url) && ["folder", "page", "book", "assign"].includes(item.kind))
       .sort((left, right) => Number(right.kind === "folder") - Number(left.kind === "folder"));
-    await visit(pages, signal, async (parent) => {
+    await visit(pages, scanSignal, async (parent) => {
       seenActivities.add(parent.url);
       try {
-        const detail = await readPage(parent.url, signal);
+        const detail = await readPage(parent.url, scanSignal);
         add(detail.materials, parent);
         for (const chapter of detail.chapters) {
-          if (signal.aborted) break;
+          if (scanSignal.aborted) break;
           try {
-            add((await readPage(chapter, signal)).materials, parent);
+            add((await readPage(chapter, scanSignal)).materials, parent);
           } catch {
             skipped++;
           }
@@ -317,12 +322,12 @@ async function materials(courseId, deep, signal) {
   if (index && deep) await scanAttachments();
 
   addSections([...first.sections, ...(index?.sectionUrls ?? [])]);
-  for (let offset = 0; offset < sections.length && !signal.aborted;) {
+  for (let offset = 0; offset < sections.length && !scanSignal.aborted;) {
     const batch = sections.slice(offset);
     offset += batch.length;
-    await visit(batch, signal, async (url) => {
+    await visit(batch, scanSignal, async (url) => {
       try {
-        const detail = await readPage(url, signal);
+        const detail = await readPage(url, scanSignal);
         add(detail.materials);
         addSections(detail.sections.filter((section) => section.startsWith(main + "&section=")));
       } catch {
@@ -331,9 +336,15 @@ async function materials(courseId, deep, signal) {
     });
   }
 
-  if (deep && !signal.aborted) await scanAttachments();
+  if (deep && !scanSignal.aborted) await scanAttachments();
 
   const warnings = [];
+  if (exactFile.signal.aborted) {
+    return {
+      materials: [...found.values()],
+      warnings: ["Found the requested filename. Use deep=True to check every activity for other copies."],
+    };
+  }
   if (skipped) warnings.push(`Moodle did not load ${skipped} linked pages. Results may be partial.`);
   if (sectionLimitReached) warnings.push(`The scan reached ${MAX_COURSE_SECTIONS} course sections. Results may be partial.`);
   if (signal.aborted) warnings.push("The scan timed out. Results are partial.");
@@ -452,7 +463,9 @@ async function handle(native, { id, op, args = {} }) {
   try {
     if (op === "mobile_service") send({ result: await mobileService(control.signal) });
     if (op === "courses") send({ result: await courses(control.signal) });
-    if (op === "materials") send({ result: await materials(args.course_id, args.deep, control.signal) });
+    if (op === "materials") {
+      send({ result: await materials(args.course_id, args.deep, control.signal, args.target_filename) });
+    }
     if (op === "download") await download(args.url, control.signal, send);
   } catch (error) {
     try {
