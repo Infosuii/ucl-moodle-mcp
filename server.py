@@ -86,7 +86,7 @@ def tokens(value):
 def matches(words, *fields):
     parts = tokens(" ".join(str(field or "") for field in fields))
     haystack = " ".join(parts)
-    return all(word in (parts if word.isdecimal() else haystack) for word in words)
+    return all(word in (parts if word.isdecimal() or len(word) == 1 else haystack) for word in words)
 
 
 @mcp.tool(annotations=READ_ONLY)
