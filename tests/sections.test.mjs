@@ -6,7 +6,7 @@ const project = `${course}&section=4`;
 const week = `${course}&section=8`;
 const resource = { title: "Lab notes", kind: "resource", url: "https://moodle.ucl.ac.uk/mod/resource/view.php?id=24" };
 
-async function scan(t, pages, stalled = new Set(), stalledParser) {
+async function scan(t, pages, { stalled = new Set(), stalledParser, state, deep = false } = {}) {
   const fetched = [];
   let connect;
   let receive;
@@ -28,8 +28,16 @@ async function scan(t, pages, stalled = new Set(), stalledParser) {
     },
     action: { onClicked: ignoredEvent },
   };
-  t.mock.method(globalThis, "fetch", async (input, { signal }) => {
+  t.mock.method(globalThis, "fetch", async (input, { signal, method, body }) => {
     const url = String(input);
+    if (new URL(url).pathname === "/lib/ajax/service.php") {
+      assert.equal(method, "POST");
+      assert.deepEqual(JSON.parse(body), [{ index: 0, methodname: "core_courseformat_get_state", args: { courseid: 17 } }]);
+      fetched.push("course index");
+      const response = new Response(JSON.stringify([{ error: false, data: state }]));
+      Object.defineProperty(response, "url", { value: url });
+      return response;
+    }
     assert.ok(pages.has(url));
     fetched.push(url);
     if (stalled.has(url)) {
@@ -37,7 +45,8 @@ async function scan(t, pages, stalled = new Set(), stalledParser) {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
     }
-    const response = new Response("Course", { headers: { "Content-Type": "text/html" } });
+    const html = state === undefined ? "Course" : 'M.cfg = {"sesskey":"sample"}';
+    const response = new Response(html, { headers: { "Content-Type": "text/html" } });
     Object.defineProperty(response, "url", { value: url });
     return response;
   });
@@ -46,7 +55,7 @@ async function scan(t, pages, stalled = new Set(), stalledParser) {
   connect();
   const reply = await new Promise((resolve) => {
     finish = resolve;
-    receive({ id: "sections", op: "materials", args: { course_id: 17, deep: false } });
+    receive({ id: "sections", op: "materials", args: { course_id: 17, deep } });
   });
   return { result: reply.result, fetched };
 }
@@ -73,7 +82,55 @@ test("a stalled page does not prevent the scan reaching later sections", { timeo
   t.mock.method(AbortSignal, "timeout", () => timeout(20));
   const stalledParser = [...stalled][0];
   stalled.delete(stalledParser);
-  const { result } = await scan(t, pages, stalled, stalledParser);
+  const { result } = await scan(t, pages, { stalled, stalledParser });
   assert.deepEqual(result.materials, [{ ...resource, section: "Week 8" }]);
   assert.deepEqual(result.warnings, ["Moodle did not load 3 linked pages. Results may be partial."]);
+});
+
+test("the Moodle index finds titled activities without opening each section", { timeout: 2000 }, async (t) => {
+  const initialLink = { title: "File in the main course page", kind: "file", section: "",
+    url: "https://moodle.ucl.ac.uk/pluginfile.php/3/course/section/4/notes.pdf" };
+  const pages = new Map([[course, { sections: [week], materials: [initialLink] }]]);
+  const data = { course: { id: 17 }, section: [{ id: 32, title: "Week 8" }], cm: [
+    { uservisible: true, sectionid: 32, name: resource.title, url: resource.url },
+    { uservisible: false, sectionid: 32, name: "Restricted file", url: resource.url + "1" },
+    { uservisible: true, sectionid: 32, name: "Unrelated origin",
+      url: "https://example.invalid/mod/resource/view.php?id=51" },
+  ] };
+  const { result, fetched } = await scan(t, pages, { state: JSON.stringify(data) });
+  assert.deepEqual(result, { materials: [{ ...resource, section: "Week 8" }, initialLink], warnings: [] });
+  assert.deepEqual(fetched, [course, "course index"]);
+});
+
+test("an unavailable Moodle index preserves section traversal", { timeout: 2000 }, async (t) => {
+  const pages = new Map([
+    [course, { sections: [week], materials: [] }],
+    [week, { sections: [], materials: [resource] }],
+  ]);
+  const { result, fetched } = await scan(t, pages, { state: null });
+  assert.deepEqual(result, { materials: [{ ...resource, section: "" }], warnings: [] });
+  assert.deepEqual(fetched, [course, "course index", week]);
+});
+
+test("deep scans find indexed folder files before visiting section pages", { timeout: 2000 }, async (t) => {
+  const folder = "https://moodle.ucl.ac.uk/mod/folder/view.php?id=72";
+  const file = { title: "Folder notes", kind: "file",
+    url: "https://moodle.ucl.ac.uk/pluginfile.php/5/mod_folder/content/0/notes.pdf" };
+  const inline = { title: "Inline notes", kind: "file",
+    url: "https://moodle.ucl.ac.uk/pluginfile.php/3/course/section/4/notes.pdf" };
+  const pages = new Map([
+    [course, { sections: [], materials: [] }],
+    [folder, { sections: [], chapters: [], materials: [file] }],
+    [week, { sections: [], materials: [inline] }],
+  ]);
+  const state = {
+    course: { id: 17 },
+    section: [{ id: 32, title: "Week 8", sectionurl: week }],
+    cm: [{ uservisible: true, sectionid: 32, name: "Lab folder", url: folder }],
+  };
+  const { result, fetched } = await scan(t, pages, { state, deep: true });
+  assert.deepEqual(fetched, [course, "course index", folder, week]);
+  assert.deepEqual(result.materials[1], { ...file, activity: "Lab folder", section: "Week 8" });
+  assert.ok(result.materials.some((item) => item.url === inline.url));
+  assert.deepEqual(result.warnings, []);
 });

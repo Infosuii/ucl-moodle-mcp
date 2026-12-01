@@ -104,9 +104,13 @@ async function ajax(methodname, args, signal, sesskey) {
   return Array.isArray(body) && !body[0]?.error ? body[0]?.data : null;
 }
 
+function sessionKey(html) {
+  return html.match(/["']?sesskey["']?\s*:\s*["']([a-z0-9]+)["']/i)?.[1];
+}
+
 async function courses(signal) {
   const { html } = await page(ORIGIN + "/my/courses.php", signal);
-  const sesskey = html.match(/["']?sesskey["']?\s*:\s*["']([a-z0-9]+)["']/i)?.[1];
+  const sesskey = sessionKey(html);
   if (!sesskey || /<body[^>]+\bid=["']page-login-/.test(html)) {
     throw new Error("Sign into Moodle at https://moodle.ucl.ac.uk in this Chrome profile and retry.");
   }
@@ -132,9 +136,16 @@ async function mobileService(signal) {
   return { mobile_web_services_enabled: flag === true || flag === 1 || flag === "1" };
 }
 
+function pageSignal(signal) {
+  return AbortSignal.any([signal, AbortSignal.timeout(PAGE_REQUEST_TIMEOUT_MS)]);
+}
+
 async function readPage(url, signal) {
-  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(PAGE_REQUEST_TIMEOUT_MS)]);
-  const input = await page(url, requestSignal);
+  const requestSignal = pageSignal(signal);
+  return parseWithTimeout(await page(url, requestSignal), requestSignal);
+}
+
+async function parseWithTimeout(input, requestSignal) {
   requestSignal.throwIfAborted();
   let onAbort;
   const cancelled = new Promise((_, reject) => {
@@ -184,13 +195,66 @@ async function visit(urls, signal, apply) {
   }));
 }
 
+function courseSectionUrl(value, courseId) {
+  if (typeof value !== "string") return null;
+  const url = localUrl(value);
+  if (!url) return null;
+  const id = url.searchParams.get("id");
+  if (url.pathname === "/course/section.php" && positiveInt(id)) {
+    return ORIGIN + "/course/section.php?id=" + id;
+  }
+  const section = url.searchParams.get("section");
+  if (url.pathname === "/course/view.php" && id === String(courseId) && positiveInt(section)) {
+    return ORIGIN + "/course/view.php?id=" + id + "&section=" + section;
+  }
+  return null;
+}
+
+async function courseIndex(courseId, signal, sesskey) {
+  if (!sesskey) return null;
+  try {
+    const raw = await ajax("core_courseformat_get_state", { courseid: Number(courseId) }, pageSignal(signal), sesskey);
+    const state = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (Number(state?.course?.id) !== Number(courseId) ||
+        !Array.isArray(state.section) || !Array.isArray(state.cm)) return null;
+
+    const sections = new Map(state.section.map((section) => [Number(section.id), section]));
+    const materials = new Map();
+    for (const item of state.cm) {
+      if (!(item.uservisible === true || item.uservisible === 1) ||
+          typeof item.name !== "string" || typeof item.url !== "string") continue;
+      const rawUrl = localUrl(item.url);
+      const url = rawUrl && viewUrl(rawUrl);
+      const section = sections.get(Number(item.sectionid));
+      if (url && section) {
+        materials.set(url.href, {
+          title: item.name.trim(), kind: moduleRoute(url), section: section.title?.trim() || "", url: url.href,
+        });
+      }
+    }
+    // The index supplies the activity list. HTML still supplies inline file links in deep scans.
+    const sectionUrls = state.section.map((section) => courseSectionUrl(section.sectionurl, courseId)).filter(Boolean);
+    return materials.size ? { materials, sectionUrls } : null;
+  } catch {
+    return null;
+  }
+}
+
 async function materials(courseId, deep, signal) {
   if (!positiveInt(courseId)) throw new Error("Supply a positive Moodle course ID.");
   const main = ORIGIN + "/course/view.php?id=" + courseId;
-  const first = await readPage(main, signal);
-  const found = new Map(first.materials.map((item) => [item.url, item]));
+  const requestSignal = pageSignal(signal);
+  const input = await page(main, requestSignal);
+  const first = await parseWithTimeout(input, requestSignal);
+  const index = await courseIndex(courseId, signal, sessionKey(input.html));
+  const found = new Map(index?.materials);
+  for (const item of first.materials) {
+    if (!found.has(item.url)) found.set(item.url, item);
+  }
+  if (index && !deep) return { materials: [...found.values()], warnings: [] };
   const sections = [];
-  const seenSections = new Set([main]);
+  const seenSections = new Set([main, input.base]);
+  const seenActivities = new Set();
   let skipped = 0;
   let sectionLimitReached = false;
 
@@ -220,24 +284,12 @@ async function materials(courseId, deep, signal) {
     }
   }
 
-  addSections(first.sections);
-  for (let offset = 0; offset < sections.length && !signal.aborted;) {
-    const batch = sections.slice(offset);
-    offset += batch.length;
-    await visit(batch, signal, async (url) => {
-      try {
-        const detail = await readPage(url, signal);
-        add(detail.materials);
-        addSections(detail.sections.filter((section) => section.startsWith(main + "&section=")));
-      } catch {
-        skipped++;
-      }
-    });
-  }
-
-  if (deep) {
-    const pages = [...found.values()].filter((item) => ["folder", "page", "book", "assign"].includes(item.kind));
+  async function scanAttachments() {
+    const pages = [...found.values()]
+      .filter((item) => !seenActivities.has(item.url) && ["folder", "page", "book", "assign"].includes(item.kind))
+      .sort((left, right) => Number(right.kind === "folder") - Number(left.kind === "folder"));
     await visit(pages, signal, async (parent) => {
+      seenActivities.add(parent.url);
       try {
         const detail = await readPage(parent.url, signal);
         add(detail.materials, parent);
@@ -254,6 +306,25 @@ async function materials(courseId, deep, signal) {
       }
     });
   }
+
+  if (index && deep) await scanAttachments();
+
+  addSections([...first.sections, ...(index?.sectionUrls ?? [])]);
+  for (let offset = 0; offset < sections.length && !signal.aborted;) {
+    const batch = sections.slice(offset);
+    offset += batch.length;
+    await visit(batch, signal, async (url) => {
+      try {
+        const detail = await readPage(url, signal);
+        add(detail.materials);
+        addSections(detail.sections.filter((section) => section.startsWith(main + "&section=")));
+      } catch {
+        skipped++;
+      }
+    });
+  }
+
+  if (deep && !signal.aborted) await scanAttachments();
 
   const warnings = [];
   if (skipped) warnings.push(`Moodle did not load ${skipped} linked pages. Results may be partial.`);

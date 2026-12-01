@@ -74,6 +74,8 @@ uv run --no-project --locked --script server.py list_courses '{"query":"ENGF0001
 - **Find course materials** by week, filename, or assignment title. An individual course search can also check folders, books, pages, and assignment attachments. Deep searches across all courses take longer.
 - **Download Moodle-hosted files** up to 200 MiB. External services such as Lecturecast and SharePoint use their own connections.
 
+For activity titles and week names, use `deep: false` to search Moodle's course index. Use a deep search for files inside activities or linked from section text. If Moodle's index is unavailable, the bridge reads the course sections directly.
+
 Course and file visibility follows your Moodle permissions. If Moodle logs you out, sign in again in the same Chrome profile. If the extension shows an exclamation mark, click it to reconnect. Disabling the extension disconnects the bridge for every client.
 
 Moodle can redirect downloads to its AWS storage bucket. Chrome may ask for access to that host when you reload an older extension. If a file link fails, check whether it opens in the same signed-in Chrome profile.
