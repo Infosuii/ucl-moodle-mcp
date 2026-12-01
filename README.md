@@ -83,3 +83,10 @@ Course and file visibility follows your Moodle permissions. If Moodle logs you o
 Moodle can redirect downloads to its AWS storage bucket. Chrome may ask for access to that host when you reload an older extension. If a file link fails, check whether it opens in the same signed-in Chrome profile.
 
 Use UCL materials according to their access and sharing terms. Keep downloaded course files out of public repositories.
+
+## Codex usage for finding and downloading files
+
+Ask Codex to find and download a Week 10 resource in ENGF0001. The MCP searches Moodle by week and downloads a matching file in the same task. For bigger searches, the bridge can check multiple Moodle pages in one tool call.
+
+- **Tool-result tokens.** A live Week 10 run returned six matches and downloaded one file. The MCP's search and download responses totaled about 520–700 tokens. The search accounted for about 450–620 tokens. Two comparable Moodle page reads with Computer Use totaled about 2,500 tokens before downloading, so the MCP lookup used about 75–80% fewer tool-result tokens in this comparison. Counts use the `o200k_base` tokenizer.
+- **Estimated Codex allowance for the full task.** With the course already identified, assume two browser reads or one MCP search, followed by one download step and a final reply in each workflow. Counting each step equally gives three steps with MCP and four with Computer Use. A task that uses 1% of the allowance with Computer Use would use about 0.75% with MCP under that estimate. Actual usage also depends on the model, context, and tool results. [How Codex counts usage](https://learn.chatgpt.com/docs/pricing#token-rates)
