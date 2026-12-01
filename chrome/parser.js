@@ -98,6 +98,14 @@ export function parsePage(html, base) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || message?.target !== "moodle-parser") return;
   try {
+    if (Array.isArray(message.titles)) {
+      const template = document.createElement("template");
+      sendResponse(message.titles.map((title) => {
+        template.innerHTML = title;
+        return (template.content.textContent || "").replace(/\s+/g, " ").trim();
+      }));
+      return;
+    }
     sendResponse(parsePage(message.html, message.base));
   } catch {
     sendResponse({ error: "Chrome could not read the Moodle page." });

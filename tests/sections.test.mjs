@@ -24,7 +24,10 @@ async function scan(t, pages, { stalled = new Set(), stalledParser, state, deep 
       connectNative: () => native,
       getContexts: async () => [{}],
       getURL: (path) => path,
-      sendMessage: async ({ base }) => base === stalledParser ? new Promise(() => {}) : pages.get(base),
+      sendMessage: async ({ base, titles }) => {
+        if (titles) return titles.map((title) => title.replaceAll("&amp;", "&"));
+        return base === stalledParser ? new Promise(() => {}) : pages.get(base);
+      },
     },
     action: { onClicked: ignoredEvent },
   };
@@ -92,13 +95,15 @@ test("the Moodle index finds titled activities without opening each section", { 
     url: "https://moodle.ucl.ac.uk/pluginfile.php/3/course/section/4/notes.pdf" };
   const pages = new Map([[course, { sections: [week], materials: [initialLink] }]]);
   const data = { course: { id: 17 }, section: [{ id: 32, title: "Week 8" }], cm: [
-    { uservisible: true, sectionid: 32, name: resource.title, url: resource.url },
+    { uservisible: true, sectionid: 32, name: "Lab notes &amp; guide", url: resource.url },
     { uservisible: false, sectionid: 32, name: "Restricted file", url: resource.url + "1" },
     { uservisible: true, sectionid: 32, name: "Unrelated origin",
       url: "https://example.invalid/mod/resource/view.php?id=51" },
   ] };
   const { result, fetched } = await scan(t, pages, { state: JSON.stringify(data) });
-  assert.deepEqual(result, { materials: [{ ...resource, section: "Week 8" }, initialLink], warnings: [] });
+  assert.deepEqual(result, {
+    materials: [{ ...resource, title: "Lab notes & guide", section: "Week 8" }, initialLink], warnings: [],
+  });
   assert.deepEqual(fetched, [course, "course index"]);
 });
 

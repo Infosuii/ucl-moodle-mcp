@@ -232,6 +232,13 @@ async function courseIndex(courseId, signal, sesskey) {
         });
       }
     }
+    const titles = [...new Set([...materials.values()].flatMap(({ title, section }) => [title, section]))];
+    const plain = await parseWithTimeout({ titles }, pageSignal(signal));
+    const decoded = new Map(titles.map((title, index) => [title, plain[index]]));
+    for (const item of materials.values()) {
+      item.title = decoded.get(item.title);
+      item.section = decoded.get(item.section);
+    }
     // The index supplies the activity list. HTML still supplies inline file links in deep scans.
     const sectionUrls = state.section.map((section) => courseSectionUrl(section.sectionurl, courseId)).filter(Boolean);
     return materials.size ? { materials, sectionUrls } : null;
