@@ -6,12 +6,20 @@ The server works with AI clients that can launch a local MCP server over standar
 
 ## Connect Chrome
 
-Requires macOS, Google Chrome 116 or later, Python 3.11 or later, and `uv`.
+Requires macOS or Linux (including CachyOS), desktop Google Chrome or Chromium 116 or later, Python 3.11 or later, and `uv`.
 
 1. Clone this repository to a short local path such as `~/code/ucl-moodle-mcp`.
-2. Run `python3 -B install.py` from the repository directory to register the Chrome native messaging host. The installer prints the command your MCP client should launch.
-3. Sign into [UCL Moodle](https://moodle.ucl.ac.uk) in Google Chrome. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the repository's `chrome` folder.
+2. Run `python3 -B install.py` from the repository directory to register the native messaging host. Add `--browser chromium` if you use Chromium. The installer prints the manifest path and the command your MCP client should launch.
+3. Sign into [UCL Moodle](https://moodle.ucl.ac.uk) in the desktop browser you selected. In that same profile, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the repository's `chrome` folder.
 4. Click **UCL Moodle Bridge** in Chrome's Extensions menu if it doesn't connect automatically. The badge shows **ON** when the bridge is connected. Keep Chrome running in that profile. You can close the Moodle tab.
+
+On CachyOS, you can install the required packages with `sudo pacman -S --needed chromium python uv git`. Clone the fork's Linux branch with:
+
+```sh
+git clone --branch linux https://github.com/Infosuii/ucl-moodle-mcp.git
+```
+
+The ChatGPT in-app browser cannot load this unpacked extension. Sign into Moodle in desktop Chrome or Chromium so the bridge can use that session.
 
 ## Connect an AI client
 
@@ -23,7 +31,7 @@ Run the setup commands below from the repository directory. Use the absolute `uv
 python3 -B install.py --codex
 ```
 
-Restart Codex so it loads `ucl_moodle`.
+Add `--browser chromium` to the command if you use Chromium. Restart Codex so it loads `ucl_moodle`, then run `moodle_status` to verify the connection.
 
 **Claude Code or Gemini CLI**
 
@@ -56,7 +64,7 @@ Add a local `stdio` server named `ucl_moodle`. Set the command to the absolute p
 ]
 ```
 
-The AI app must run the command on the same Mac as Chrome. If you move the checkout, rerun the installer from its new location, reload the Chrome extension from that copy, and update your client launch command.
+The AI app must run the command on the same computer as the desktop browser. If you move the checkout, rerun the installer from its new location, reload the browser extension from that copy, and update your client launch command.
 
 ## Call tools from the shell
 
