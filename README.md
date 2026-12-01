@@ -1,0 +1,79 @@
+# UCL Moodle MCP
+
+Unofficial UCL Moodle integration. Find course files by module, week, or title and download them to `~/Downloads/Moodle MCP`.
+
+The server works with AI clients that can launch a local MCP server over standard input/output (`stdio`). Agents with local terminal access can also call the same tools from the shell. Moodle access comes from your signed-in Chrome profile. Your AI client's login is separate, and your Moodle cookies and session key stay in Chrome.
+
+## Connect Chrome
+
+Requires macOS, Google Chrome 116 or later, Python 3.11 or later, and `uv`.
+
+1. Clone this repository to a short local path such as `~/code/ucl-moodle-mcp`.
+2. Run `python3 -B install.py` from the repository directory to register the Chrome native messaging host. The installer prints the command your MCP client should launch.
+3. Sign into [UCL Moodle](https://moodle.ucl.ac.uk) in Google Chrome. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the repository's `chrome` folder.
+4. Click **UCL Moodle Bridge** in Chrome's Extensions menu if it doesn't connect automatically. The badge shows **ON** when the bridge is connected. Keep Chrome running in that profile. You can close the Moodle tab.
+
+## Connect an AI client
+
+Run the setup commands below from the repository directory. Use the absolute `uv` and `server.py` paths that the installer prints when entering a command in another client.
+
+**Codex**
+
+```sh
+python3 -B install.py --codex
+```
+
+Restart Codex so it loads `ucl_moodle`.
+
+**Claude Code or Gemini CLI**
+
+```sh
+moodle_uv="$(command -v uv)"
+moodle_server="$PWD/server.py"
+
+# Claude Code
+claude mcp add --transport stdio --scope user ucl_moodle -- \
+  "$moodle_uv" run --no-project --locked --script "$moodle_server"
+
+# Gemini CLI
+gemini mcp add --transport stdio --scope user ucl_moodle \
+  "$moodle_uv" run --no-project --locked --script "$moodle_server"
+```
+
+Restart your client and ask it to run `moodle_status`.
+
+**Other MCP clients**
+
+Add a local `stdio` server named `ucl_moodle`. Set the command to the absolute path to `uv` and supply these arguments, with your actual checkout path:
+
+```json
+[
+  "run",
+  "--no-project",
+  "--locked",
+  "--script",
+  "/absolute/path/to/ucl-moodle-mcp/server.py"
+]
+```
+
+The AI app must run the command on the same Mac as Chrome. If you move the checkout, rerun the installer from its new location, reload the Chrome extension from that copy, and update your client launch command.
+
+## Call tools from the shell
+
+Use these commands from the repository directory. Each prints JSON. Tool arguments use the same schema and validation as MCP calls.
+
+```sh
+uv run --no-project --locked --script server.py --list-tools
+uv run --no-project --locked --script server.py moodle_status
+uv run --no-project --locked --script server.py list_courses '{"query":"ENGF0001"}'
+```
+
+## What you can do
+
+- **Find courses** by module code or title.
+- **Find course materials** by week, filename, or assignment title. An individual course search can also check folders, books, pages, and assignment attachments. Deep searches across all courses take longer.
+- **Download Moodle-hosted files** up to 200 MiB. External services such as Lecturecast and SharePoint use their own connections.
+
+Course and file visibility follows your Moodle permissions. If Moodle logs you out, sign in again in the same Chrome profile. If the extension shows an exclamation mark, click it to reconnect. Disabling the extension disconnects the bridge for every client.
+
+Use UCL materials according to their access and sharing terms. Keep downloaded course files out of public repositories.

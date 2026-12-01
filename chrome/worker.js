@@ -1,0 +1,302 @@
+import { fileUrl, localUrl, MAX_FILE_BYTES, moduleRoute, ORIGIN, positiveInt, viewUrl } from "./routes.js";
+
+const HOST = "com.ucl_moodle.codex";
+const ACTIVE = new Map();
+let port;
+let openingParser;
+
+async function badge(text, title, color) {
+  await chrome.action.setBadgeBackgroundColor({ color });
+  await chrome.action.setBadgeText({ text });
+  await chrome.action.setTitle({ title });
+}
+
+function connect() {
+  if (port) return;
+  const native = chrome.runtime.connectNative(HOST);
+  port = native;
+  native.onMessage.addListener((message) => {
+    if (message.ready) {
+      void badge("ON", "Moodle bridge connected. Use moodle_status to check sign-in.", "#236845");
+    } else if (message.cancel) {
+      ACTIVE.get(message.cancel)?.abort();
+    } else if (message.id) {
+      void handle(native, message);
+    }
+  });
+  native.onDisconnect.addListener(() => {
+    const reason = chrome.runtime.lastError?.message ?? "Chrome bridge disconnected.";
+    for (const controller of ACTIVE.values()) controller.abort();
+    if (port === native) port = undefined;
+    void badge("!", reason + " Click to reconnect.", "#983b2e");
+  });
+}
+
+chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onInstalled.addListener(connect);
+chrome.action.onClicked.addListener(connect);
+
+async function request(url, signal, options = {}) {
+  let response;
+  try {
+    response = await fetch(url, {
+      credentials: "include",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      redirect: "follow",
+      signal,
+      ...options,
+    });
+  } catch {
+    throw new Error(signal.aborted ? "Moodle request timed out." : "Chrome could not reach UCL Moodle.");
+  }
+  const final = localUrl(response.url);
+  if (!final || /^\/login\//.test(final.pathname) || response.status === 401) {
+    throw new Error("Sign into Moodle at https://moodle.ucl.ac.uk in this Chrome profile and retry.");
+  }
+  if (response.status === 403 || response.headers.get("cf-mitigated") === "challenge") {
+    throw new Error("UCL Moodle denied this request. Check your Moodle sign-in and access in Chrome.");
+  }
+  if (!response.ok) throw new Error("UCL Moodle returned HTTP " + response.status + ".");
+  return response;
+}
+
+async function page(url, signal) {
+  const response = await request(url, signal);
+  if (!response.headers.get("content-type")?.includes("html")) {
+    await response.body?.cancel();
+    throw new Error("Moodle returned a file where a course page was expected.");
+  }
+  return { html: await response.text(), base: response.url };
+}
+
+async function ajax(methodname, args, signal, sesskey) {
+  const query = new URLSearchParams({ info: methodname });
+  if (sesskey) query.set("sesskey", sesskey);
+  const route = sesskey ? "service.php" : "service-nologin.php";
+  const response = await request(ORIGIN + "/lib/ajax/" + route + "?" + query, signal, {
+    method: "POST",
+    body: JSON.stringify([{ index: 0, methodname, args }]),
+    headers: { "Content-Type": "application/json" },
+  });
+  const body = await response.json().catch(() => null);
+  return Array.isArray(body) && !body[0]?.error ? body[0]?.data : null;
+}
+
+async function courses(signal) {
+  const { html } = await page(ORIGIN + "/my/courses.php", signal);
+  const sesskey = html.match(/["']?sesskey["']?\s*:\s*["']([a-z0-9]+)["']/i)?.[1];
+  if (!sesskey || /<body[^>]+\bid=["']page-login-/.test(html)) {
+    throw new Error("Sign into Moodle at https://moodle.ucl.ac.uk in this Chrome profile and retry.");
+  }
+  const data = await ajax("core_course_get_enrolled_courses_by_timeline_classification",
+    { classification: "all", offset: 0, limit: 0 }, signal, sesskey);
+  if (!Array.isArray(data?.courses)) {
+    throw new Error("Moodle did not return your course list. Reopen My courses in Chrome and retry.");
+  }
+  return data.courses.filter((course) => positiveInt(course.id)).map((course) => ({
+    id: Number(course.id),
+    name: course.fullname,
+    code: course.shortname,
+    url: ORIGIN + "/course/view.php?id=" + course.id,
+  }));
+}
+
+async function mobileService(signal) {
+  const data = await ajax("tool_mobile_get_public_config", {}, signal);
+  const flag = data?.enablemobilewebservice;
+  if (![true, false, 0, 1, "0", "1"].includes(flag)) {
+    throw new Error("UCL Moodle did not expose its mobile web service setting.");
+  }
+  return { mobile_web_services_enabled: flag === true || flag === 1 || flag === "1" };
+}
+
+async function readPage(url, signal) {
+  const input = await page(url, signal);
+  if (!openingParser) {
+    openingParser = chrome.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [chrome.runtime.getURL("offscreen.html")],
+    }).then((contexts) => {
+      if (!contexts.length) {
+        return chrome.offscreen.createDocument({
+          url: "offscreen.html",
+          reasons: ["DOM_PARSER"],
+          justification: "Extract Moodle course file links from inert course HTML.",
+        });
+      }
+    });
+  }
+  try {
+    await openingParser;
+  } finally {
+    openingParser = undefined;
+  }
+  const parsed = await chrome.runtime.sendMessage({ target: "moodle-parser", ...input });
+  if (!parsed || parsed.error) throw new Error(parsed?.error ?? "Could not read the Moodle course.");
+  if (parsed.accessError) throw new Error("Moodle did not grant access to this page.");
+  return parsed;
+}
+
+async function visit(urls, signal, apply) {
+  const pending = urls.values();
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    for (const item of pending) {
+      if (signal.aborted) return;
+      await apply(item);
+    }
+  }));
+}
+
+async function materials(courseId, deep, signal) {
+  if (!positiveInt(courseId)) throw new Error("Supply a positive Moodle course ID.");
+  const main = ORIGIN + "/course/view.php?id=" + courseId;
+  const first = await readPage(main, signal);
+  const found = new Map(first.materials.map((item) => [item.url, item]));
+  let skipped = 0;
+
+  function add(items, parent) {
+    for (const item of items) {
+      if (!found.has(item.url)) {
+        found.set(item.url, {
+          ...item,
+          section: item.section || parent?.section || "",
+          ...(parent && { activity: parent.title }),
+        });
+      }
+    }
+  }
+
+  const sections = first.sections.filter((url) => url !== main);
+  await visit(sections, signal, async (url) => {
+    try {
+      add((await readPage(url, signal)).materials);
+    } catch {
+      skipped++;
+    }
+  });
+
+  if (deep) {
+    const pages = [...found.values()].filter((item) => ["folder", "page", "book", "assign"].includes(item.kind));
+    await visit(pages, signal, async (parent) => {
+      try {
+        const detail = await readPage(parent.url, signal);
+        add(detail.materials, parent);
+        for (const chapter of detail.chapters) {
+          if (signal.aborted) break;
+          try {
+            add((await readPage(chapter, signal)).materials, parent);
+          } catch {
+            skipped++;
+          }
+        }
+      } catch {
+        skipped++;
+      }
+    });
+  }
+
+  const warnings = [];
+  if (skipped) warnings.push(`Moodle did not load ${skipped} linked pages. Results may be partial.`);
+  if (signal.aborted) warnings.push("The scan timed out. Results are partial.");
+  return { materials: [...found.values()], warnings };
+}
+
+function filenameFrom(response) {
+  const disposition = response.headers.get("content-disposition") || "";
+  const extended = disposition.match(/filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i)?.[1];
+  if (extended) {
+    try {
+      return decodeURIComponent(extended.trim());
+    } catch {
+      // Fall back to the older filename field.
+    }
+  }
+  return disposition.match(/filename\s*=\s*(?:"([^"]+)"|([^;]+))/i)?.slice(1).find(Boolean)?.trim() || "";
+}
+
+async function download(value, signal, send) {
+  const url = localUrl(value);
+  const view = url && viewUrl(url);
+  const file = url && fileUrl(url);
+  if (!file && (!view || moduleRoute(view) !== "resource")) {
+    throw new Error("Choose a Moodle file URL or a File activity from the materials list.");
+  }
+  if (file) file.searchParams.set("forcedownload", "1");
+  if (view) view.searchParams.set("redirect", "1");
+  let response = await request(file || view, signal);
+  let final = localUrl(response.url);
+  let name = filenameFrom(response);
+
+  if (view && !fileUrl(final) && !name && response.headers.get("content-type")?.includes("html")) {
+    await response.body?.cancel();
+    const detail = await readPage(view.href, signal);
+    const linked = detail.materials.filter((entry) => entry.kind === "file");
+    if (linked.length !== 1) throw new Error("Moodle returned a resource page. Choose its direct file link.");
+    return download(linked[0].url, signal, send);
+  }
+  if (!fileUrl(final) || !response.body) {
+    await response.body?.cancel();
+    throw new Error("Moodle did not return a downloadable course file.");
+  }
+  if (!name && response.headers.get("content-type")?.includes("html")) {
+    await response.body.cancel();
+    throw new Error("Moodle returned a web page in place of the file.");
+  }
+  if (!name) {
+    const segment = final.pathname.split("/").at(-1);
+    try {
+      name = decodeURIComponent(segment);
+    } catch {
+      name = segment;
+    }
+  }
+
+  const header = response.headers.get("content-length");
+  const bytes = header && !response.headers.get("content-encoding") ? Number(header) : null;
+  if (bytes > MAX_FILE_BYTES) {
+    await response.body.cancel();
+    throw new Error("This file exceeds the 200 MiB download limit.");
+  }
+  send({ file: { name, bytes } });
+  const reader = response.body.getReader();
+  let total = 0;
+  try {
+    while (true) {
+      const { value: chunk, done } = await reader.read();
+      if (done) break;
+      total += chunk.length;
+      if (total > MAX_FILE_BYTES) throw new Error("This file exceeds the 200 MiB download limit.");
+      for (let offset = 0; offset < chunk.length; offset += 48 * 1024) {
+        const slice = chunk.subarray(offset, offset + 48 * 1024);
+        const binary = [...slice].map((byte) => String.fromCharCode(byte)).join("");
+        send({ chunk: btoa(binary) });
+      }
+    }
+    send({ done: true });
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+async function handle(native, { id, op, args = {} }) {
+  const control = new AbortController();
+  ACTIVE.set(id, control);
+  const timer = setTimeout(() => control.abort(), 75_000);
+  const send = (reply) => native.postMessage({ id, ...reply });
+  try {
+    if (op === "mobile_service") send({ result: await mobileService(control.signal) });
+    if (op === "courses") send({ result: await courses(control.signal) });
+    if (op === "materials") send({ result: await materials(args.course_id, args.deep, control.signal) });
+    if (op === "download") await download(args.url, control.signal, send);
+  } catch (error) {
+    try {
+      send({ error: error instanceof Error ? error.message : "Moodle request failed." });
+    } catch {
+      // Chrome closed the native port while the request was running.
+    }
+  } finally {
+    clearTimeout(timer);
+    ACTIVE.delete(id);
+  }
+}

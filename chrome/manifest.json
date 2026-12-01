@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "UCL Moodle Bridge",
+  "description": "Read course files with a local MCP client through your signed-in UCL Moodle session.",
+  "version": "0.2.0",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "nativeMessaging",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "https://moodle.ucl.ac.uk/*"
+  ],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Connect the UCL Moodle bridge"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwy9es0QjNMjZg33jRPLtsPMd40kPVYpFbbOgzuPn9c61ErM6lyQQlwjprgRWrXeCno1R+IrHXW1X03K20zJBldcOm1G3+R80+x1rCYtMJs8QaXsVEp+Ihf+rh3ajBXjOjyoHfqscBeejGh6hi4wBbC4P+AgN52s+hVPzduc0GVWWgb2EfD04h/bKePPDgiOQlgCf13sZnjDv0Os7o52Kk0q5epVE/rWJqDUW1rEI9jWhVDqRFz2X5tM/VVd3lb/rIZ6k9VT973iwLIOpqijP9vyRLWVRRdZBDkWF3cLeCtYG75qzen0UHyK+Bu+eaBT/pEBUNqf9BCfX2Jqx5TBnYwIDAQAB"
+}

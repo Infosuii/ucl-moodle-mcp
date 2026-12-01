@@ -1,0 +1,103 @@
+import { fileUrl, localUrl, moduleRoute, positiveInt, viewUrl } from "./routes.js";
+
+function nameOf(anchor) {
+  const title = anchor.querySelector(".instancename, .aalink") || anchor;
+  const clone = title.cloneNode(true);
+  clone.querySelectorAll(".accesshide, .sr-only, .visually-hidden, .activityiconcontainer").forEach((el) => el.remove());
+  return (clone.textContent || anchor.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+}
+
+function sectionName(element) {
+  const section = element.closest("[data-sectionname], [data-for='section'], li.section, .course-section");
+  return section?.dataset.sectionname
+    || section?.querySelector(".sectionname, [data-for='section_title']")?.textContent.trim()
+    || "";
+}
+
+export function parsePage(html, base) {
+  // Template contents stay inert. No Moodle script, image or frame is loaded.
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const root = template.content;
+  const content = root.querySelector("#region-main, [role='main'], main") || root;
+  const sections = new Set();
+  const chapters = new Set();
+  const materials = new Map();
+  const baseUrl = new URL(base);
+  const courseId = baseUrl.searchParams.get("id");
+
+  for (const anchor of content.querySelectorAll("a[href]")) {
+    const url = localUrl(anchor.getAttribute("href"), base);
+    if (!url) continue;
+
+    // Moodle shows section links under different course formats.
+    const id = url.searchParams.get("id");
+    if (url.pathname === "/course/section.php" && positiveInt(id)) {
+      sections.add(new URL("/course/section.php?id=" + id, base).href);
+    }
+    const section = url.searchParams.get("section");
+    if (url.pathname === "/course/view.php" && id === courseId && positiveInt(section)) {
+      sections.add(new URL("/course/view.php?id=" + id + "&section=" + section, base).href);
+    }
+
+    const file = fileUrl(url);
+    if (file) {
+      const rawName = file.pathname.split("/").at(-1);
+      let filename = rawName;
+      try {
+        filename = decodeURIComponent(rawName);
+      } catch {
+        // Preserve the encoded name for older resources with malformed filenames.
+      }
+      materials.set(file.href, { title: nameOf(anchor) || filename, filename, kind: "file",
+        section: sectionName(anchor), url: file.href });
+      continue;
+    }
+
+    const view = viewUrl(url);
+    if (!view) continue;
+    const kind = moduleRoute(view);
+    if (kind === "book" && view.searchParams.has("chapterid")) {
+      if (id === courseId && baseUrl.pathname === view.pathname) chapters.add(view.href);
+      continue;
+    }
+    if (baseUrl.pathname.startsWith("/course/")) {
+      const title = nameOf(anchor);
+      if (title) materials.set(view.href, { title, kind, section: sectionName(anchor), url: view.href });
+    }
+  }
+
+  // Book chapter navigation can sit outside the main content region.
+  if (baseUrl.pathname === "/mod/book/view.php") {
+    for (const anchor of root.querySelectorAll("a[href*='chapterid=']")) {
+      const url = localUrl(anchor.getAttribute("href"), base);
+      const view = url && viewUrl(url);
+      if (view?.pathname === baseUrl.pathname && view.searchParams.get("id") === courseId) {
+        chapters.add(view.href);
+      }
+    }
+  }
+
+  const found = [...materials.values()];
+  // Core File resources may render the actual file as an embedded document.
+  if (baseUrl.pathname === "/mod/resource/view.php") {
+    for (const embed of content.querySelectorAll("iframe[src], embed[src], object[data]")) {
+      const url = localUrl(embed.getAttribute("src") || embed.getAttribute("data"), base);
+      const file = url && fileUrl(url);
+      if (file) found.push({ kind: "file", url: file.href });
+    }
+  }
+  const accessError = Boolean(root.querySelector(
+    "#notice .continuebutton, .moodle-exception-message, #page-enrol-index, #page-login-index",
+  ));
+  return { sections: [...sections], chapters: [...chapters], materials: found, accessError };
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id || message?.target !== "moodle-parser") return;
+  try {
+    sendResponse(parsePage(message.html, message.base));
+  } catch {
+    sendResponse({ error: "Chrome could not read the Moodle page." });
+  }
+});
