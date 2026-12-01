@@ -1,6 +1,7 @@
 import { fileUrl, localUrl, MAX_FILE_BYTES, moduleRoute, ORIGIN, positiveInt, signedStorageUrl, viewUrl } from "./routes.js";
 
 const HOST = "com.ucl_moodle.codex";
+const MAX_COURSE_SECTIONS = 120;
 const ACTIVE = new Map();
 let port;
 let openingParser;
@@ -171,28 +172,51 @@ async function materials(courseId, deep, signal) {
   const main = ORIGIN + "/course/view.php?id=" + courseId;
   const first = await readPage(main, signal);
   const found = new Map(first.materials.map((item) => [item.url, item]));
+  const sections = [];
+  const seenSections = new Set([main]);
   let skipped = 0;
+  let sectionLimitReached = false;
+
+  function addSections(urls) {
+    for (const url of urls) {
+      if (seenSections.has(url)) continue;
+      if (sections.length >= MAX_COURSE_SECTIONS) {
+        sectionLimitReached = true;
+        break;
+      }
+      seenSections.add(url);
+      sections.push(url);
+    }
+  }
 
   function add(items, parent) {
     for (const item of items) {
-      if (!found.has(item.url)) {
+      const section = item.section || parent?.section || "";
+      const previous = found.get(item.url);
+      if (!previous || (!previous.section && section)) {
         found.set(item.url, {
           ...item,
-          section: item.section || parent?.section || "",
+          section,
           ...(parent && { activity: parent.title }),
         });
       }
     }
   }
 
-  const sections = first.sections.filter((url) => url !== main);
-  await visit(sections, signal, async (url) => {
-    try {
-      add((await readPage(url, signal)).materials);
-    } catch {
-      skipped++;
-    }
-  });
+  addSections(first.sections);
+  for (let offset = 0; offset < sections.length && !signal.aborted;) {
+    const batch = sections.slice(offset);
+    offset += batch.length;
+    await visit(batch, signal, async (url) => {
+      try {
+        const detail = await readPage(url, signal);
+        add(detail.materials);
+        addSections(detail.sections.filter((section) => section.startsWith(main + "&section=")));
+      } catch {
+        skipped++;
+      }
+    });
+  }
 
   if (deep) {
     const pages = [...found.values()].filter((item) => ["folder", "page", "book", "assign"].includes(item.kind));
@@ -216,6 +240,7 @@ async function materials(courseId, deep, signal) {
 
   const warnings = [];
   if (skipped) warnings.push(`Moodle did not load ${skipped} linked pages. Results may be partial.`);
+  if (sectionLimitReached) warnings.push(`The scan reached ${MAX_COURSE_SECTIONS} course sections. Results may be partial.`);
   if (signal.aborted) warnings.push("The scan timed out. Results are partial.");
   return { materials: [...found.values()], warnings };
 }

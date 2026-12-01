@@ -4,7 +4,7 @@ function nameOf(anchor) {
   const title = anchor.querySelector(".instancename, .aalink") || anchor;
   const clone = title.cloneNode(true);
   clone.querySelectorAll(".accesshide, .sr-only, .visually-hidden, .activityiconcontainer").forEach((el) => el.remove());
-  return (clone.textContent || anchor.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+  return (clone.textContent?.trim() || anchor.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
 }
 
 function sectionName(element) {
@@ -25,6 +25,8 @@ export function parsePage(html, base) {
   const materials = new Map();
   const baseUrl = new URL(base);
   const courseId = baseUrl.searchParams.get("id");
+  const activeTab = [...content.querySelectorAll("#tabs-tree-start .nav-link.active")].at(-1);
+  const pageSection = activeTab ? nameOf(activeTab) : "";
 
   for (const anchor of content.querySelectorAll("a[href]")) {
     const url = localUrl(anchor.getAttribute("href"), base);
@@ -50,7 +52,7 @@ export function parsePage(html, base) {
         // Preserve the encoded name for older resources with malformed filenames.
       }
       materials.set(file.href, { title: nameOf(anchor) || filename, filename, kind: "file",
-        section: sectionName(anchor), url: file.href });
+        section: sectionName(anchor) || pageSection, url: file.href });
       continue;
     }
 
@@ -63,7 +65,7 @@ export function parsePage(html, base) {
     }
     if (baseUrl.pathname.startsWith("/course/")) {
       const title = nameOf(anchor);
-      if (title) materials.set(view.href, { title, kind, section: sectionName(anchor), url: view.href });
+      if (title) materials.set(view.href, { title, kind, section: sectionName(anchor) || pageSection, url: view.href });
     }
   }
 

@@ -151,14 +151,18 @@ class NativeServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
 
+def prepare_runtime():
+    RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    details = RUNTIME.lstat()
+    if details.st_uid != os.getuid() or not stat.S_ISDIR(details.st_mode) or details.st_mode & 0o077:
+        raise SystemExit("The Moodle runtime directory must be private and owned by your user.")
+
+
 def run_native():
     if sys.argv[1:] != [extension_origin()]:
         return 1
     os.umask(0o077)
-    RUNTIME.mkdir(mode=0o700, exist_ok=True)
-    details = RUNTIME.lstat()
-    if details.st_uid != os.getuid() or not stat.S_ISDIR(details.st_mode) or details.st_mode & 0o077:
-        raise SystemExit("The Moodle runtime directory must be private and owned by your user.")
+    prepare_runtime()
     with (RUNTIME / "chrome.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

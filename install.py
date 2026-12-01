@@ -11,10 +11,24 @@ import sys
 import tempfile
 from pathlib import Path
 
-from bridge import HOST, PROJECT, RUNTIME, extension_origin
+from bridge import HOST, PROJECT, RUNTIME, extension_origin, prepare_runtime
 
 CHROME = Path.home() / "Library" / "Application Support" / "Google" / "Chrome" / "NativeMessagingHosts"
 MANIFEST = CHROME / f"{HOST}.json"
+
+
+def write_atomically(path, contents, mode):
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}-", delete=False,
+    ) as temp:
+        pending = Path(temp.name)
+        try:
+            temp.write(contents)
+            temp.close()
+            pending.chmod(mode)
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 def configure_timeout():
@@ -30,14 +44,8 @@ def configure_timeout():
     table = original[start:end]
     if re.search(r"^tool_timeout_sec\s*=", table, flags=re.MULTILINE):
         return
-    with tempfile.NamedTemporaryFile(mode="w", dir=config_dir, prefix=".moodle-config-", delete=False) as temp:
-        pending = Path(temp.name)
-        temp.write(original[:start] + "tool_timeout_sec = 180\n" + original[start:])
-    try:
-        pending.chmod(config.stat().st_mode & 0o777)
-        pending.replace(config)
-    finally:
-        pending.unlink(missing_ok=True)
+    contents = original[:start] + "tool_timeout_sec = 180\n" + original[start:]
+    write_atomically(config, contents, config.stat().st_mode & 0o777)
 
 
 def install(register_codex):
@@ -49,14 +57,10 @@ def install(register_codex):
         sys.exit("Install the Codex CLI or run setup without --codex.")
     if len(bytes(RUNTIME / "chrome.sock")) >= 104:
         sys.exit("Move the project to a shorter local path before installing.")
-    if not RUNTIME.parent.is_dir():
-        RUNTIME.parent.mkdir(parents=True)
-
-    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    prepare_runtime()
     launcher = RUNTIME / "native-host"
     command = [sys.executable, "-B", str(PROJECT / "bridge.py")]
-    launcher.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
-    launcher.chmod(0o700)
+    write_atomically(launcher, "#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n', 0o700)
 
     CHROME.mkdir(parents=True, exist_ok=True)
     manifest = {
@@ -66,7 +70,7 @@ def install(register_codex):
         "type": "stdio",
         "allowed_origins": [extension_origin()],
     }
-    MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n")
+    write_atomically(MANIFEST, json.dumps(manifest, indent=2) + "\n", 0o600)
     server_command = [uv, "run", "--no-project", "--locked", "--script", str(PROJECT / "server.py")]
     if codex:
         subprocess.run(

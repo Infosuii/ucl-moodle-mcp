@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "UCL Moodle Bridge",
   "description": "Read course files with a local MCP client through your signed-in UCL Moodle session.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "minimum_chrome_version": "116",
   "permissions": [
     "nativeMessaging",
