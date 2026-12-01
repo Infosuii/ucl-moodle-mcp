@@ -1,4 +1,4 @@
-"""Install the UCL Moodle native messaging host for Chrome on macOS."""
+"""Install the UCL Moodle native messaging host for Chrome or Chromium."""
 
 import argparse
 import json
@@ -13,8 +13,20 @@ from pathlib import Path
 
 from bridge import HOST, PROJECT, RUNTIME, extension_origin, prepare_runtime
 
-CHROME = Path.home() / "Library" / "Application Support" / "Google" / "Chrome" / "NativeMessagingHosts"
-MANIFEST = CHROME / f"{HOST}.json"
+def native_manifest_path(browser):
+    if sys.platform == "darwin":
+        config = Path.home() / "Library" / "Application Support"
+        browser_dir = {"chrome": "Google/Chrome", "chromium": "Chromium"}[browser]
+    elif sys.platform == "linux":
+        config = Path(
+            os.environ.get("CHROME_CONFIG_HOME")
+            or os.environ.get("XDG_CONFIG_HOME")
+            or Path.home() / ".config"
+        )
+        browser_dir = {"chrome": "google-chrome", "chromium": "chromium"}[browser]
+    else:
+        sys.exit("This installer supports macOS and Linux.")
+    return config / browser_dir / "NativeMessagingHosts" / f"{HOST}.json"
 
 
 def write_atomically(path, contents, mode):
@@ -48,7 +60,8 @@ def configure_timeout():
     write_atomically(config, contents, config.stat().st_mode & 0o777)
 
 
-def install(register_codex):
+def install(register_codex, browser="chrome"):
+    manifest_path = native_manifest_path(browser)
     uv = shutil.which("uv")
     if not uv:
         sys.exit("Install uv before running this setup.")
@@ -62,7 +75,7 @@ def install(register_codex):
     command = [sys.executable, "-B", str(PROJECT / "bridge.py")]
     write_atomically(launcher, "#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n', 0o700)
 
-    CHROME.mkdir(parents=True, exist_ok=True)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest = {
         "name": HOST,
         "description": "UCL Moodle Bridge",
@@ -70,7 +83,7 @@ def install(register_codex):
         "type": "stdio",
         "allowed_origins": [extension_origin()],
     }
-    write_atomically(MANIFEST, json.dumps(manifest, indent=2) + "\n", 0o600)
+    write_atomically(manifest_path, json.dumps(manifest, indent=2) + "\n", 0o600)
     server_command = [uv, "run", "--no-project", "--locked", "--script", str(PROJECT / "server.py")]
     if codex:
         subprocess.run(
@@ -78,15 +91,16 @@ def install(register_codex):
             check=True,
         )
         configure_timeout()
+    print(f"Native messaging host: {manifest_path}")
     print(f"Local MCP server command: {shlex.join(server_command)}")
-    print("In Chrome, open chrome://extensions, enable Developer mode, and choose Load unpacked.")
+    print(f"In {browser.title()}, open chrome://extensions, enable Developer mode, and choose Load unpacked.")
     print(f"Select {PROJECT / 'chrome'}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex", action="store_true", help="Also register the server with Codex.")
+    parser.add_argument("--browser", choices=("chrome", "chromium"), default="chrome",
+                        help="Browser to register the host for (default: chrome).")
     args = parser.parse_args()
-    if sys.platform != "darwin":
-        sys.exit("This installer targets Google Chrome on macOS.")
-    install(args.codex)
+    install(args.codex, args.browser)
