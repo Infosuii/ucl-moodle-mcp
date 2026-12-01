@@ -12,6 +12,7 @@ import stat
 import struct
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -20,6 +21,8 @@ RUNTIME = PROJECT.parents[1] / "work" / "moodle" if PROJECT.parent.name == "outp
 SOCKET = RUNTIME / "chrome.sock"
 HOST = "com.ucl_moodle.codex"
 MAX_FRAME = 8 * 1024 * 1024
+# A 4,000-character URL can occupy up to 48,000 bytes in ASCII JSON.
+MAX_REQUEST_BYTES = 64 * 1024
 TIMEOUT = 95
 
 
@@ -137,13 +140,23 @@ class RequestHandler(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(TIMEOUT)
         try:
-            request = json.loads(self.rfile.readline(8192))
+            line = self.rfile.readline(MAX_REQUEST_BYTES + 1)
+            if not line:
+                return
+            if len(line) > MAX_REQUEST_BYTES:
+                self.wfile.write(b'{"error":"The Moodle bridge request is too large."}\n')
+                return
+            try:
+                request = json.loads(line)
+            except ValueError:
+                self.wfile.write(b'{"error":"The Moodle bridge request is invalid."}\n')
+                return
             if not isinstance(request, dict) or request.get("op") not in {"courses", "materials", "download", "mobile_service"}:
                 self.wfile.write(b'{"error":"Unknown Moodle bridge operation."}\n')
                 return
             for reply in self.server.port.request(request):
                 self.wfile.write(encode(reply) + b"\n")
-        except (OSError, ValueError):
+        except OSError:
             pass
 
 
@@ -158,15 +171,26 @@ def prepare_runtime():
         raise SystemExit("The Moodle runtime directory must be private and owned by your user.")
 
 
+def acquire_profile_lock(lock):
+    # After an extension reload, the previous host may still be shutting down.
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+
+
 def run_native():
     if sys.argv[1:] != [extension_origin()]:
         return 1
     os.umask(0o077)
     prepare_runtime()
     with (RUNTIME / "chrome.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not acquire_profile_lock(lock):
             NativePort().send({"error": "The bridge is already connected in another Chrome profile."})
             return 1
         SOCKET.unlink(missing_ok=True)

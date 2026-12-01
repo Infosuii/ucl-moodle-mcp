@@ -2,6 +2,7 @@ import { fileUrl, localUrl, MAX_FILE_BYTES, moduleRoute, ORIGIN, positiveInt, si
 
 const HOST = "com.ucl_moodle.codex";
 const MAX_COURSE_SECTIONS = 120;
+const PAGE_REQUEST_TIMEOUT_MS = 12_000;
 const ACTIVE = new Map();
 let port;
 let openingParser;
@@ -15,6 +16,7 @@ async function badge(text, title, color) {
 function connect() {
   if (port) return;
   const native = chrome.runtime.connectNative(HOST);
+  let startupError;
   port = native;
   native.onMessage.addListener((message) => {
     if (message.ready) {
@@ -23,10 +25,13 @@ function connect() {
       ACTIVE.get(message.cancel)?.abort();
     } else if (message.id) {
       void handle(native, message);
+    } else if (message.error) {
+      startupError = message.error;
     }
   });
   native.onDisconnect.addListener(() => {
-    const reason = chrome.runtime.lastError?.message ?? "Chrome bridge disconnected.";
+    const transportError = chrome.runtime.lastError?.message;
+    const reason = startupError ?? transportError ?? "Chrome bridge disconnected.";
     for (const controller of ACTIVE.values()) controller.abort();
     if (port === native) port = undefined;
     void badge("!", reason + " Click to reconnect.", "#983b2e");
@@ -128,7 +133,19 @@ async function mobileService(signal) {
 }
 
 async function readPage(url, signal) {
-  return parsePage(await page(url, signal));
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(PAGE_REQUEST_TIMEOUT_MS)]);
+  const input = await page(url, requestSignal);
+  requestSignal.throwIfAborted();
+  let onAbort;
+  const cancelled = new Promise((_, reject) => {
+    onAbort = () => reject(requestSignal.reason);
+    requestSignal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([parsePage(input), cancelled]);
+  } finally {
+    requestSignal.removeEventListener("abort", onAbort);
+  }
 }
 
 async function parsePage(input) {
