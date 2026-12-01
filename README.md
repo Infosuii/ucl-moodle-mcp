@@ -76,4 +76,6 @@ uv run --no-project --locked --script server.py list_courses '{"query":"ENGF0001
 
 Course and file visibility follows your Moodle permissions. If Moodle logs you out, sign in again in the same Chrome profile. If the extension shows an exclamation mark, click it to reconnect. Disabling the extension disconnects the bridge for every client.
 
+Moodle can redirect downloads to its AWS storage bucket. Chrome may ask for access to that host when you reload an older extension. If a file link fails, check whether it opens in the same signed-in Chrome profile.
+
 Use UCL materials according to their access and sharing terms. Keep downloaded course files out of public repositories.

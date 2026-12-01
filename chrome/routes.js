@@ -38,3 +38,17 @@ export function fileUrl(url) {
   if (!match || /%2f|%5c|%00/i.test(url.pathname)) return null;
   return new URL(url.pathname, ORIGIN);
 }
+
+// Moodle file storage responds with expiring AWS Signature Version 4 URLs.
+export function signedStorageUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.origin === "https://ucl-eu-west-2-moodle-sitedata.s3.eu-west-2.amazonaws.com" &&
+        !url.username && !url.password && /^[a-f0-9]{64}$/i.test(url.searchParams.get("X-Amz-Signature") || "")) {
+      return url;
+    }
+  } catch {
+    // Only absolute URLs from the response to a Moodle download are candidates.
+  }
+  return null;
+}

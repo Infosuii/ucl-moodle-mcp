@@ -1,4 +1,4 @@
-import { fileUrl, localUrl, MAX_FILE_BYTES, moduleRoute, ORIGIN, positiveInt, viewUrl } from "./routes.js";
+import { fileUrl, localUrl, MAX_FILE_BYTES, moduleRoute, ORIGIN, positiveInt, signedStorageUrl, viewUrl } from "./routes.js";
 
 const HOST = "com.ucl_moodle.codex";
 const ACTIVE = new Map();
@@ -36,7 +36,16 @@ chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 chrome.action.onClicked.addListener(connect);
 
-async function request(url, signal, options = {}) {
+class MoodleTransportError extends Error {
+  constructor(url, cause) {
+    const path = new URL(url).pathname.split("/").slice(0, 3).join("/");
+    const match = cause?.message?.match(/\b(?:net::)?ERR_[A-Z_]+\b/);
+    const reason = match?.[0] || (cause?.name === "TypeError" ? "Fetch failed" : "Browser request failed");
+    super(`Chrome could not complete the Moodle request for ${path} (${reason}).`, { cause });
+  }
+}
+
+async function request(url, signal, { download = false, ...options } = {}) {
   let response;
   try {
     response = await fetch(url, {
@@ -47,12 +56,18 @@ async function request(url, signal, options = {}) {
       signal,
       ...options,
     });
-  } catch {
-    throw new Error(signal.aborted ? "Moodle request timed out." : "Chrome could not reach UCL Moodle.");
+  } catch (cause) {
+    if (signal.aborted) throw new Error("Moodle request timed out.", { cause });
+    throw new MoodleTransportError(url, cause);
   }
   const final = localUrl(response.url);
-  if (!final || /^\/login\//.test(final.pathname) || response.status === 401) {
+  const storage = download && signedStorageUrl(response.url);
+  if (!final && !storage) throw new Error("Moodle redirected the request to a different site.");
+  if ((final && /^\/login\//.test(final.pathname)) || response.status === 401) {
     throw new Error("Sign into Moodle at https://moodle.ucl.ac.uk in this Chrome profile and retry.");
+  }
+  if (storage && response.status === 403) {
+    throw new Error("Moodle file storage rejected the signed download. Retry from the Moodle activity or file link.");
   }
   if (response.status === 403 || response.headers.get("cf-mitigated") === "challenge") {
     throw new Error("UCL Moodle denied this request. Check your Moodle sign-in and access in Chrome.");
@@ -112,7 +127,10 @@ async function mobileService(signal) {
 }
 
 async function readPage(url, signal) {
-  const input = await page(url, signal);
+  return parsePage(await page(url, signal));
+}
+
+async function parsePage(input) {
   if (!openingParser) {
     openingParser = chrome.runtime.getContexts({
       contextTypes: ["OFFSCREEN_DOCUMENT"],
@@ -202,8 +220,7 @@ async function materials(courseId, deep, signal) {
   return { materials: [...found.values()], warnings };
 }
 
-function filenameFrom(response) {
-  const disposition = response.headers.get("content-disposition") || "";
+function filenameFrom(disposition = "") {
   const extended = disposition.match(/filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i)?.[1];
   if (extended) {
     try {
@@ -215,6 +232,26 @@ function filenameFrom(response) {
   return disposition.match(/filename\s*=\s*(?:"([^"]+)"|([^;]+))/i)?.slice(1).find(Boolean)?.trim() || "";
 }
 
+async function requestDownload(url, option, signal) {
+  const preferred = new URL(url);
+  preferred.searchParams.set(option, "1");
+  try {
+    return await request(preferred, signal, { download: true });
+  } catch (firstError) {
+    if (!(firstError instanceof MoodleTransportError)) throw firstError;
+    try {
+      return await request(url, signal, { download: true });
+    } catch (error) {
+      if (!(error instanceof MoodleTransportError)) throw error;
+      throw new Error(`${error.message} The request also failed with ${option}=1.`, { cause: firstError });
+    }
+  }
+}
+
+function resourceFiles(detail) {
+  return [...new Set(detail.materials.filter((item) => item.kind === "file").map((item) => item.url))];
+}
+
 async function download(value, signal, send) {
   const url = localUrl(value);
   const view = url && viewUrl(url);
@@ -222,20 +259,22 @@ async function download(value, signal, send) {
   if (!file && (!view || moduleRoute(view) !== "resource")) {
     throw new Error("Choose a Moodle file URL or a File activity from the materials list.");
   }
-  if (file) file.searchParams.set("forcedownload", "1");
-  if (view) view.searchParams.set("redirect", "1");
-  let response = await request(file || view, signal);
-  let final = localUrl(response.url);
-  let name = filenameFrom(response);
+  const response = await requestDownload(file || view, file ? "forcedownload" : "redirect", signal);
+  const final = localUrl(response.url);
+  const storage = signedStorageUrl(response.url);
+  const sourceFile = (final && fileUrl(final)) || file;
+  let name = filenameFrom(response.headers.get("content-disposition") ||
+    storage?.searchParams.get("response-content-disposition") || "");
 
-  if (view && !fileUrl(final) && !name && response.headers.get("content-type")?.includes("html")) {
-    await response.body?.cancel();
-    const detail = await readPage(view.href, signal);
-    const linked = detail.materials.filter((entry) => entry.kind === "file");
+  if (view && !storage && !sourceFile && !name && response.headers.get("content-type")?.includes("html")) {
+    let linked = resourceFiles(await parsePage({ html: await response.text(), base: response.url }));
+    if (linked.length === 0 && final.searchParams.has("redirect")) {
+      linked = resourceFiles(await readPage(view.href, signal));
+    }
     if (linked.length !== 1) throw new Error("Moodle returned a resource page. Choose its direct file link.");
-    return download(linked[0].url, signal, send);
+    return download(linked[0], signal, send);
   }
-  if (!fileUrl(final) || !response.body) {
+  if (!(storage || (final && fileUrl(final))) || !response.body) {
     await response.body?.cancel();
     throw new Error("Moodle did not return a downloadable course file.");
   }
@@ -243,8 +282,14 @@ async function download(value, signal, send) {
     await response.body.cancel();
     throw new Error("Moodle returned a web page in place of the file.");
   }
+  if (!name && !sourceFile) {
+    await response.body.cancel();
+    const linked = resourceFiles(await readPage(view.href, signal));
+    if (linked.length !== 1) throw new Error("Moodle file storage did not provide a filename. Choose the direct file link.");
+    return download(linked[0], signal, send);
+  }
   if (!name) {
-    const segment = final.pathname.split("/").at(-1);
+    const segment = sourceFile.pathname.split("/").at(-1);
     try {
       name = decodeURIComponent(segment);
     } catch {

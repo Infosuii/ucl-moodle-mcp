@@ -9,7 +9,8 @@
     "offscreen"
   ],
   "host_permissions": [
-    "https://moodle.ucl.ac.uk/*"
+    "https://moodle.ucl.ac.uk/*",
+    "https://ucl-eu-west-2-moodle-sitedata.s3.eu-west-2.amazonaws.com/*"
   ],
   "background": {
     "service_worker": "worker.js",
