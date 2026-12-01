@@ -3,7 +3,12 @@ import { fileUrl, localUrl, MAX_FILE_BYTES, moduleRoute, ORIGIN, positiveInt, si
 const HOST = "com.ucl_moodle.codex";
 const MAX_COURSE_SECTIONS = 120;
 const PAGE_REQUEST_TIMEOUT_MS = 12_000;
+const PAGE_RETRY_TIMEOUT_MS = 24_000;
+const DEEP_SCAN_SLICE_MS = 50_000;
+const DEEP_SCAN_LIFETIME_MS = 5 * 60_000;
+const MAX_DEEP_SCANS = 8;
 const ACTIVE = new Map();
+const DEEP_SCANS = new Map();
 let port;
 let openingParser;
 
@@ -136,13 +141,18 @@ async function mobileService(signal) {
   return { mobile_web_services_enabled: flag === true || flag === 1 || flag === "1" };
 }
 
-function pageSignal(signal) {
-  return AbortSignal.any([signal, AbortSignal.timeout(PAGE_REQUEST_TIMEOUT_MS)]);
+function pageSignal(signal, timeout = PAGE_REQUEST_TIMEOUT_MS) {
+  return AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
 }
 
-async function readPage(url, signal) {
-  const requestSignal = pageSignal(signal);
-  return parseWithTimeout(await page(url, requestSignal), requestSignal);
+async function readPage(url, signal, timeout) {
+  const requestSignal = pageSignal(signal, timeout);
+  try {
+    return await parseWithTimeout(await page(url, requestSignal), requestSignal);
+  } catch (error) {
+    requestSignal.throwIfAborted();
+    throw error;
+  }
 }
 
 async function parseWithTimeout(input, requestSignal) {
@@ -247,21 +257,45 @@ async function courseIndex(courseId, signal, sesskey) {
   }
 }
 
-async function materials(courseId, deep, signal, targetFilename) {
+function deepScan(courseId, sesskey, restart) {
+  if (!sesskey) return null;
+  const now = Date.now();
+  for (const [id, scan] of DEEP_SCANS) {
+    if (scan.sesskey !== sesskey || scan.expires <= now) DEEP_SCANS.delete(id);
+  }
+  const id = Number(courseId);
+  const existing = restart ? null : DEEP_SCANS.get(id);
+  DEEP_SCANS.delete(id);
+  if (DEEP_SCANS.size >= MAX_DEEP_SCANS) DEEP_SCANS.delete(DEEP_SCANS.keys().next().value);
+  const scan = existing ?? { sesskey, expires: now + DEEP_SCAN_LIFETIME_MS, pages: new Map(), found: new Map() };
+  DEEP_SCANS.set(id, scan);
+  return scan;
+}
+
+function isTransient(error) {
+  return error instanceof MoodleTransportError || error?.name === "TimeoutError" ||
+    error?.cause?.name === "TimeoutError" || /^UCL Moodle returned HTTP 5\d{2}\./.test(error?.message);
+}
+
+async function materials(courseId, deep, signal, targetFilename, restart) {
   if (!positiveInt(courseId)) throw new Error("Supply a positive Moodle course ID.");
   const main = ORIGIN + "/course/view.php?id=" + courseId;
   const requestSignal = pageSignal(signal);
   const input = await page(main, requestSignal);
   const first = await parseWithTimeout(input, requestSignal);
-  const index = await courseIndex(courseId, signal, sessionKey(input.html));
-  const found = new Map(index?.materials);
+  const sesskey = sessionKey(input.html);
+  const saved = deep ? deepScan(courseId, sesskey, restart) : null;
+  const index = saved?.index ?? await courseIndex(courseId, signal, sesskey);
+  if (saved && index) saved.index = index;
+  const found = saved?.found ?? new Map();
   const target = typeof targetFilename === "string" ? targetFilename.normalize("NFKC").toLowerCase() : "";
   const exactFile = new AbortController();
   const scanSignal = target ? AbortSignal.any([signal, exactFile.signal]) : signal;
   const sections = [];
   const seenSections = new Set([main, input.base]);
   const seenActivities = new Set();
-  let skipped = 0;
+  const failedPages = new Set();
+  const retryPages = new Set();
   let sectionLimitReached = false;
 
   function addSections(urls) {
@@ -276,6 +310,9 @@ async function materials(courseId, deep, signal, targetFilename) {
     }
   }
 
+  const matchesTarget = (item) => target && item.kind === "file" &&
+    item.filename?.normalize("NFKC").toLowerCase() === target;
+
   function add(items, parent) {
     for (const item of items) {
       const section = item.section || parent?.section || "";
@@ -287,14 +324,43 @@ async function materials(courseId, deep, signal, targetFilename) {
           ...(parent && { activity: parent.title }),
         });
       }
-      if (target && item.kind === "file" && item.filename?.normalize("NFKC").toLowerCase() === target) {
-        exactFile.abort();
-      }
+      if (matchesTarget(item)) exactFile.abort();
     }
   }
 
+  if (index) add(index.materials.values());
   add(first.materials);
+  if (target && [...found.values()].some(matchesTarget)) exactFile.abort();
   if (index && !deep) return { materials: [...found.values()], warnings: [] };
+
+  async function scanPage(url) {
+    const cached = saved?.pages.get(url);
+    if (cached?.detail) return cached.detail;
+    if (cached?.failed) {
+      failedPages.add(url);
+      return null;
+    }
+    try {
+      const detail = await readPage(url, scanSignal, cached?.retry ? PAGE_RETRY_TIMEOUT_MS : undefined);
+      saved?.pages.set(url, { detail });
+      retryPages.delete(url);
+      return detail;
+    } catch (error) {
+      // A scan deadline or exact match cancels the request without using its retry.
+      if (scanSignal.aborted) return null;
+      const latest = saved?.pages.get(url);
+      if (latest?.detail) return latest.detail;
+      if (saved && !latest && isTransient(error)) {
+        saved.pages.set(url, { retry: true });
+        retryPages.add(url);
+      } else {
+        saved?.pages.set(url, { failed: true });
+        retryPages.delete(url);
+        failedPages.add(url);
+      }
+      return null;
+    }
+  }
 
   async function scanAttachments() {
     const pages = [...found.values()]
@@ -302,19 +368,13 @@ async function materials(courseId, deep, signal, targetFilename) {
       .sort((left, right) => Number(right.kind === "folder") - Number(left.kind === "folder"));
     await visit(pages, scanSignal, async (parent) => {
       seenActivities.add(parent.url);
-      try {
-        const detail = await readPage(parent.url, scanSignal);
-        add(detail.materials, parent);
-        for (const chapter of detail.chapters) {
-          if (scanSignal.aborted) break;
-          try {
-            add((await readPage(chapter, scanSignal)).materials, parent);
-          } catch {
-            skipped++;
-          }
-        }
-      } catch {
-        skipped++;
+      const detail = await scanPage(parent.url);
+      if (!detail) return;
+      add(detail.materials, parent);
+      for (const chapter of detail.chapters) {
+        if (scanSignal.aborted) break;
+        const chapterPage = await scanPage(chapter);
+        if (chapterPage) add(chapterPage.materials, parent);
       }
     });
   }
@@ -326,13 +386,10 @@ async function materials(courseId, deep, signal, targetFilename) {
     const batch = sections.slice(offset);
     offset += batch.length;
     await visit(batch, scanSignal, async (url) => {
-      try {
-        const detail = await readPage(url, scanSignal);
-        add(detail.materials);
-        addSections(detail.sections.filter((section) => section.startsWith(main + "&section=")));
-      } catch {
-        skipped++;
-      }
+      const detail = await scanPage(url);
+      if (!detail) return;
+      add(detail.materials);
+      addSections(detail.sections.filter((section) => section.startsWith(main + "&section=")));
     });
   }
 
@@ -345,8 +402,12 @@ async function materials(courseId, deep, signal, targetFilename) {
       warnings: ["Found the requested filename. Use deep=True to check every activity for other copies."],
     };
   }
-  if (skipped) warnings.push(`Moodle did not load ${skipped} linked pages. Results may be partial.`);
+  if (failedPages.size) warnings.push(`Moodle did not load ${failedPages.size} linked pages. Results may be partial.`);
   if (sectionLimitReached) warnings.push(`The scan reached ${MAX_COURSE_SECTIONS} course sections. Results may be partial.`);
+  if (saved && (signal.aborted || retryPages.size)) {
+    warnings.push("The attachment scan has more pages to check. Repeat the call without refresh to resume it.");
+    return { materials: [...found.values()], warnings, scan_pending: true };
+  }
   if (signal.aborted) warnings.push("The scan timed out. Results are partial.");
   return { materials: [...found.values()], warnings };
 }
@@ -458,13 +519,13 @@ async function download(value, signal, send) {
 async function handle(native, { id, op, args = {} }) {
   const control = new AbortController();
   ACTIVE.set(id, control);
-  const timer = setTimeout(() => control.abort(), 75_000);
+  const timer = setTimeout(() => control.abort(), op === "materials" && args.deep ? DEEP_SCAN_SLICE_MS : 75_000);
   const send = (reply) => native.postMessage({ id, ...reply });
   try {
     if (op === "mobile_service") send({ result: await mobileService(control.signal) });
     if (op === "courses") send({ result: await courses(control.signal) });
     if (op === "materials") {
-      send({ result: await materials(args.course_id, args.deep, control.signal, args.target_filename) });
+      send({ result: await materials(args.course_id, args.deep, control.signal, args.target_filename, args.restart_scan) });
     }
     if (op === "download") await download(args.url, control.signal, send);
   } catch (error) {

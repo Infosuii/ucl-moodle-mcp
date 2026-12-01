@@ -76,6 +76,8 @@ uv run --no-project --locked --script server.py list_courses '{"query":"ENGF0001
 
 Course listings use Moodle's index by default. A search in one course checks the index first and looks inside activities if it finds no match. If you give an exact filename, that follow-up can stop once it finds the file. Set `deep: true` for a full attachment search or `deep: false` for an index-only search. Searches across all courses use their indexes by default. If an index is unavailable, the bridge reads the course sections directly.
 
+Deep searches keep progress in the signed-in Chrome session for up to five minutes. A full search in one course can continue automatically for up to two more passes. If the response includes `scan_pending: true`, repeat the request with `refresh` omitted. A deep course listing with `refresh: true` starts a fresh scan.
+
 Course and file visibility follows your Moodle permissions. If Moodle logs you out, sign in again in the same Chrome profile. If the extension shows an exclamation mark, click it to reconnect. Disabling the extension disconnects the bridge for every client.
 
 Moodle can redirect downloads to its AWS storage bucket. Chrome may ask for access to that host when you reload an older extension. If a file link fails, check whether it opens in the same signed-in Chrome profile.

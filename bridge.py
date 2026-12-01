@@ -24,6 +24,8 @@ MAX_FRAME = 8 * 1024 * 1024
 # A 4,000-character URL can occupy up to 48,000 bytes in ASCII JSON.
 MAX_REQUEST_BYTES = 64 * 1024
 TIMEOUT = 95
+# Chrome budgets 50 seconds per deep pass. Keep a stuck pass within the MCP deadline.
+DEEP_MATERIALS_TIMEOUT = 60
 
 
 class MoodleError(Exception):
@@ -43,7 +45,7 @@ def encode(message):
 
 def exchange(op, **args):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(TIMEOUT)
+        conn.settimeout(DEEP_MATERIALS_TIMEOUT if op == "materials" and args.get("deep") else TIMEOUT)
         try:
             conn.connect(str(SOCKET))
         except (FileNotFoundError, ConnectionRefusedError):

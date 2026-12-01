@@ -6,7 +6,9 @@ const project = `${course}&section=4`;
 const week = `${course}&section=8`;
 const resource = { title: "Lab notes", kind: "resource", url: "https://moodle.ucl.ac.uk/mod/resource/view.php?id=24" };
 
-async function scan(t, pages, { stalled = new Set(), stalledParser, state, deep = false, targetFilename } = {}) {
+async function scan(t, pages, {
+  stalled = new Set(), stalledParser, stalledBody = new Set(), flaky = new Set(), state, deep = false, targetFilename,
+} = {}) {
   const fetched = [];
   let connect;
   let receive;
@@ -43,6 +45,7 @@ async function scan(t, pages, { stalled = new Set(), stalledParser, state, deep 
     }
     assert.ok(pages.has(url));
     fetched.push(url);
+    if (flaky.delete(url)) throw new TypeError("Failed to fetch");
     if (stalled.has(url)) {
       return new Promise((resolve, reject) => {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
@@ -51,16 +54,28 @@ async function scan(t, pages, { stalled = new Set(), stalledParser, state, deep 
     const html = state === undefined ? "Course" : 'M.cfg = {"sesskey":"sample"}';
     const response = new Response(html, { headers: { "Content-Type": "text/html" } });
     Object.defineProperty(response, "url", { value: url });
+    if (stalledBody.delete(url)) {
+      response.text = () => new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("Body aborted", "AbortError")), { once: true });
+      });
+    }
     return response;
   });
 
   await import(`../chrome/worker.js?${encodeURIComponent(t.name)}`);
   connect();
-  const reply = await new Promise((resolve) => {
-    finish = resolve;
-    receive({ id: "sections", op: "materials", args: { course_id: 17, deep, target_filename: targetFilename } });
-  });
-  return { result: reply.result, fetched };
+  async function run(restart = false) {
+    const reply = await new Promise((resolve) => {
+      finish = resolve;
+      receive({
+        id: "sections", op: "materials",
+        args: { course_id: 17, deep, target_filename: targetFilename, restart_scan: restart },
+      });
+    });
+    if (reply.error) throw new Error(reply.error);
+    return reply.result;
+  }
+  return { result: await run(), fetched, run };
 }
 
 test("course scans discover nested week tabs and fill missing section names", { timeout: 2000 }, async (t) => {
@@ -164,4 +179,59 @@ test("an exact filename lookup can finish without waiting for unrelated pages", 
   assert.deepEqual(fetched, [course, "course index", folder, other]);
   assert.ok(result.materials.some((item) => item.url === file.url));
   assert.deepEqual(result.warnings, ["Found the requested filename. Use deep=True to check every activity for other copies."]);
+});
+
+test("a deadline preserves completed section pages for the next scan", { timeout: 2000 }, async (t) => {
+  const inline = { title: "Week 8 file", kind: "file", url: "https://moodle.ucl.ac.uk/pluginfile.php/3/course/section/4/notes.pdf" };
+  const pages = new Map([
+    [course, { sections: [project, week], materials: [] }],
+    [project, { sections: [], materials: [resource] }],
+    [week, { sections: [], materials: [inline] }],
+  ]);
+  const stalled = new Set([week]);
+  const setTimer = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, delay, ...args) => setTimer(fn, delay === 50_000 ? 80 : delay, ...args));
+  const { result, fetched, run } = await scan(t, pages, { state: null, deep: true, stalled });
+  assert.equal(result.scan_pending, true);
+  assert.deepEqual(result.materials.map((item) => item.title), ["Lab notes"]);
+  stalled.clear();
+  const resumed = await run();
+  assert.equal(resumed.scan_pending, undefined);
+  assert.deepEqual(resumed.warnings, []);
+  assert.deepEqual(resumed.materials.map((item) => item.title), ["Lab notes", "Week 8 file"]);
+  assert.equal(fetched.filter((url) => url === project).length, 1);
+  assert.equal(fetched.filter((url) => url === week).length, 2);
+});
+
+test("a transient page failure gets one retry and a refresh starts over", { timeout: 2000 }, async (t) => {
+  const pages = new Map([
+    [course, { sections: [project, week], materials: [] }],
+    [project, { sections: [], materials: [resource] }],
+    [week, { sections: [], materials: [] }],
+  ]);
+  const { result, fetched, run } = await scan(t, pages, { state: null, deep: true, flaky: new Set([week]) });
+  assert.equal(result.scan_pending, true);
+  assert.equal((await run()).scan_pending, undefined);
+  assert.equal(fetched.filter((url) => url === project).length, 1);
+  assert.equal(fetched.filter((url) => url === week).length, 2);
+  await run(true);
+  assert.equal(fetched.filter((url) => url === project).length, 2);
+  assert.equal(fetched.filter((url) => url === week).length, 3);
+});
+
+test("a body that stalls after response headers gets the longer retry", { timeout: 2000 }, async (t) => {
+  const pages = new Map([
+    [course, { sections: [week], materials: [] }],
+    [week, { sections: [], materials: [resource] }],
+  ]);
+  const timeouts = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (delay) => {
+    timeouts.push(delay);
+    return timeout(40);
+  });
+  const { result, run } = await scan(t, pages, { state: null, deep: true, stalledBody: new Set([week]) });
+  assert.equal(result.scan_pending, true);
+  assert.deepEqual(await run(), { materials: [{ ...resource, section: "" }], warnings: [] });
+  assert.equal(timeouts.at(-1), 24_000);
 });
