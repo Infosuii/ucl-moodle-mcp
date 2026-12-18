@@ -45,7 +45,10 @@ def encode(message):
 
 def exchange(op, **args):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(DEEP_MATERIALS_TIMEOUT if op == "materials" and args.get("deep") else TIMEOUT)
+        timeout = DEEP_MATERIALS_TIMEOUT if op == "materials" and args.get("deep") else TIMEOUT
+        if "budget_ms" in args:
+            timeout = min(timeout, args["budget_ms"] / 1000 + 3)
+        conn.settimeout(timeout)
         try:
             conn.connect(str(SOCKET))
         except (FileNotFoundError, ConnectionRefusedError):

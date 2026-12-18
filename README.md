@@ -4,20 +4,29 @@ Unofficial UCL Moodle integration. Find course files by module, week, or title a
 
 The server works with AI clients that can launch a local MCP server over standard input/output (`stdio`). Agents with local terminal access can also call the same tools from the shell. Moodle access comes from your signed-in Chrome profile. Your AI client's login is separate, and your Moodle cookies and session key stay in Chrome.
 
+## Linux quick start
+
+For Chromium on CachyOS, install the dependencies and clone the Linux branch.
+
+```sh
+sudo pacman -S --needed chromium python uv git
+git clone --branch linux https://github.com/Infosuii/ucl-moodle-mcp.git
+cd ucl-moodle-mcp
+python3 -B install.py --browser chromium --auto-chromium --codex
+```
+
+Sign into Moodle and load the extension in Chromium as described below. Restart Codex after installation. If you already have an installation, pull the Linux branch and reload the unpacked extension before restarting the client.
+
+With `--auto-chromium`, each tool checks for the bridge. If Chromium is closed, the helper opens the existing profile and closes the instance it started when the call finishes. It leaves a browser you opened yourself running. The helper prefers `~/.local/bin/chromium` and falls back to Chromium on PATH. Run the installer again without `--auto-chromium` to disable the helper. Set `UCL_MOODLE_AUTO_CHROMIUM=1` or `0` to override the setting for a single command.
+
 ## Connect Chrome
 
 Requires macOS or Linux (including CachyOS), desktop Google Chrome or Chromium 116 or later, Python 3.11 or later, and `uv`.
 
 1. Clone this repository to a short local path such as `~/code/ucl-moodle-mcp`.
-2. Run `python3 -B install.py` from the repository directory to register the native messaging host. Add `--browser chromium` if you use Chromium. The installer prints the manifest path and the command your MCP client should launch.
+2. If you skipped the Linux quick start, run `python3 -B install.py` from the repository directory to register the native messaging host. Add `--browser chromium` if you use Chromium. The installer prints the manifest path and the command your MCP client should launch.
 3. Sign into [UCL Moodle](https://moodle.ucl.ac.uk) in the desktop browser you selected. In that same profile, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the repository's `chrome` folder.
-4. Click **UCL Moodle Bridge** in Chrome's Extensions menu if it doesn't connect automatically. The badge shows **ON** when the bridge is connected. Keep Chrome running in that profile. You can close the Moodle tab.
-
-On CachyOS, you can install the required packages with `sudo pacman -S --needed chromium python uv git`. Clone the fork's Linux branch with:
-
-```sh
-git clone --branch linux https://github.com/Infosuii/ucl-moodle-mcp.git
-```
+4. Click **UCL Moodle Bridge** in Chrome's Extensions menu if it doesn't connect automatically. The badge shows **ON** when the bridge is connected. Keep Chrome running in that profile unless you enabled automatic launch. You can close the Moodle tab.
 
 The ChatGPT in-app browser cannot load this unpacked extension. Sign into Moodle in desktop Chrome or Chromium so the bridge can use that session.
 
@@ -26,6 +35,8 @@ The ChatGPT in-app browser cannot load this unpacked extension. Sign into Moodle
 Run the setup commands below from the repository directory. Use the absolute `uv` and `server.py` paths that the installer prints when entering a command in another client.
 
 **Codex**
+
+Skip this step if you already ran the installer with `--codex`.
 
 ```sh
 python3 -B install.py --codex
@@ -78,23 +89,60 @@ uv run --no-project --locked --script server.py list_courses '{"query":"ENGF0001
 
 ## What you can do
 
-- **Find courses** by module code or title.
-- **Find course materials** by week, filename, or assignment title. An individual course search can also check folders, books, pages, and assignment attachments. Deep searches across all courses take longer.
-- **Download Moodle-hosted files** up to 200 MiB. External services such as Lecturecast and SharePoint use their own connections.
+Use `list_courses` to find the course ID. In these examples, replace 17 with that ID. Run the commands from the repository directory.
 
-Course listings use Moodle's index by default. A search in one course checks the index first and looks inside activities if it finds no match. If you give an exact filename, that follow-up can stop once it finds the file. Set `deep: true` for a full attachment search or `deep: false` for an index-only search. Searches across all courses use their indexes by default. If an index is unavailable, the bridge reads the course sections directly.
+### Find files
 
-Deep searches keep progress in the signed-in Chrome session for up to five minutes. A full search in one course can continue automatically for up to two more passes. If the response includes `scan_pending: true`, repeat the request with `refresh` omitted. A deep course listing with `refresh: true` starts a fresh scan.
+`search_materials` recognises “Week 1”, “W01” and “Week_1” as the same week. For one course, it checks the index first. If the index misses an exact filename, the bridge checks attachments too. Set `deep` to `true` to check all supported activities or `false` for the index alone. `course_materials` lists files and activities without a search term.
 
-Course and file visibility follows your Moodle permissions. If Moodle logs you out, sign in again in the same Chrome profile. If the extension shows an exclamation mark, click it to reconnect. Disabling the extension disconnects the bridge for every client.
+```sh
+uv run --no-project --locked --script server.py search_materials '{"course_id":17,"query":"week 1 slides"}'
+```
 
-Moodle can redirect downloads to its AWS storage bucket. Chrome may ask for access to that host when you reload an older extension. If a file link fails, check whether it opens in the same signed-in Chrome profile.
+Across courses, search checks the indexes by default. A long search returns a list of `remaining_course_ids`. Keep the matches already returned and pass those IDs back as `course_ids` with the same query and depth. For a single course, repeat a call that returns `scan_pending` without setting `refresh`. A fresh deep scan starts when you set `refresh` to `true`.
 
-Use UCL materials according to their access and sharing terms. Keep downloaded course files out of public repositories.
+### Download one file or a whole week
 
-## Codex usage for finding and downloading files
+`download_file` takes a Moodle file or File activity URL and saves it in `~/Downloads/Moodle MCP`. For a whole week, use `sync_materials`. It previews the list by default. Run the second command when you want to save the files.
 
-Ask Codex to find and download a Week 10 resource in ENGF0001. The MCP searches Moodle by week and downloads a matching file in the same task. For bigger searches, the bridge can check multiple Moodle pages in one tool call.
+```sh
+uv run --no-project --locked --script server.py sync_materials '{"course_id":17,"week":1}'
+uv run --no-project --locked --script server.py sync_materials '{"course_id":17,"week":1,"preview":false}'
+```
 
-- **Tool-result tokens.** A live Week 10 run returned six matches and downloaded one file. The MCP's search and download responses totaled about 520–700 tokens. The search accounted for about 450–620 tokens. Two comparable Moodle page reads with Computer Use totaled about 2,500 tokens before downloading, so the MCP lookup used about 75–80% fewer tool-result tokens in this comparison. Counts use the `o200k_base` tokenizer.
-- **Estimated Codex allowance for the full task.** With the course already identified, assume two browser reads or one MCP search, followed by one download step and a final reply in each workflow. Counting each step equally gives three steps with MCP and four with Computer Use. A task that uses 1% of the allowance with Computer Use would use about 0.75% with MCP under that estimate. Actual usage also depends on the model, context, and tool results. [How Codex counts usage](https://learn.chatgpt.com/docs/pricing#token-rates)
+- Each course gets a folder named after its module code and course ID. Week 1 files go into `Week 01`. Files without a week go into `General`.
+- Omit `week` for the entire course. Use `query` to filter titles or `urls` to select files from the preview. The listing can change between calls, so pass the URLs explicitly to save a fixed selection.
+- If `next_offset` has a value, repeat the call with that value as `offset`. For failed transfers, pass `failed_urls` as `urls` and start at offset zero. For a pending scan, finish the listing before downloading.
+- A sync skips an intact local file when Moodle supplies the same revision. A status of `verify` means the listing lacks a reliable revision. The bridge checks a strong ETag when available. Otherwise it downloads the file and compares its SHA-256 digest. Matching files are reused. Changed files get a numbered name so your edits survive.
+- The limit is 200 MiB per file. Lecturecast and SharePoint require separate access. A complete, unfiltered deep scan reports previous downloads missing from the listing under `no_longer_listed`. Sync never deletes local files.
+
+### Check assignments and quizzes
+
+```sh
+uv run --no-project --locked --script server.py list_assessments '{"course_id":17,"limit":3}'
+```
+
+The tool reads Moodle assignment and quiz overview pages, including the activity link, visible instructions, attachment links and date labels. It never starts a quiz or submits work. A null deadline means the parser could not find one. Check the activity link for the official deadline, extensions and complete instructions. Opening a page can count as a view in Moodle.
+
+### Local data and troubleshooting
+
+The bridge checks your current enrolments before each tool call. Complete listings are cached for two minutes in the private runtime directory under `index.sqlite3`. Download history there includes local paths, hashes, revision information and file URLs. The history uses an account identifier when available and falls back to the current session. You can remove that database while clients are stopped to clear the index and history. Your downloads stay in place.
+
+The extension can resume up to eight unfinished scans for five minutes after the last pass. It stores parsed page data and a session fingerprint in the browser's IndexedDB. Expired entries are discarded on the next scan. Cookies and the session key stay in the browser.
+
+If the extension shows an exclamation mark, click it to reconnect. If you need to sign in again, open Chromium yourself and sign into UCL Moodle in the same profile. For storage redirects, allow the Moodle AWS bucket when prompted. Check warnings whenever a search or sync is incomplete.
+
+Use course materials according to UCL's sharing terms. Keep downloaded files out of public repositories.
+
+## Run the tests
+
+The Python tests use the server's locked dependencies. The extension tests use Node 24.15 or newer on the 24.x line, or Node 26. They use sample pages and do not require a Moodle account.
+
+```sh
+uv venv --python 3.12
+uv export --locked --script server.py -o .venv/requirements.txt
+uv pip install -r .venv/requirements.txt
+.venv/bin/python -m unittest discover -s tests
+npm ci --ignore-scripts
+npm test
+```

@@ -7,11 +7,11 @@
 import argparse
 import asyncio
 import base64
-import json
 import hashlib
-import sqlite3
+import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import time
@@ -164,7 +164,11 @@ def tokens(value):
 def matches(words, *fields):
     parts = [part for field in fields for part in tokens(field)]
     haystack = " ".join(parts)
-    return all(word in (parts if word.isdecimal() or len(word) == 1 or re.fullmatch(r"week[0-9]+", word) else haystack) for word in words)
+    for word in words:
+        whole = word.isdecimal() or len(word) == 1 or re.fullmatch(r"week[0-9]+", word)
+        if word not in (parts if whole else haystack):
+            return False
+    return True
 
 
 def get_materials(course_id, deep, *, refresh=False, continue_before=None, **options):
@@ -286,7 +290,6 @@ def search_materials(
     found = []
     warnings = []
     used_deep = initially_deep
-    scan_pending = False
     remaining = []
     with ThreadPoolExecutor(max_workers=3) as executor:
         for i in range(0, len(courses), 3):
@@ -470,6 +473,11 @@ def sync_materials(
             continue
         if matches(words, *fields) and (not selected or item["url"] in selected):
             items[item["url"]] = (item, number)
+    # Compare only complete, unfiltered scans. A missing link is never permission to delete a file.
+    absent = []
+    if deep and not warnings and not selected and week is None and not words and offset == 0:
+        seen = {file_identity(url)[0] for url in items}
+        absent = [row["path"] for key, row in history.items() if key not in seen]
     missing = sorted(selected - set(items))
     if missing:
         warnings.append("Some selected URLs are absent from this listing or filter.")
@@ -504,7 +512,7 @@ def sync_materials(
     return {"course_id": course_id, "preview": preview, "total": len(ordered), "files": files,
             "next_offset": end if end < len(ordered) else None, "warnings": warnings,
             "failed_urls": [row["url"] for row in files if row["status"] == "failed"],
-            "unmatched_urls": missing}
+            "unmatched_urls": missing, "no_longer_listed": absent}
 
 
 @tool(READ_ONLY)
