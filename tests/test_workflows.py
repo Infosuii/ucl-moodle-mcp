@@ -145,6 +145,14 @@ class Workflows(unittest.TestCase):
         self.assertEqual(self.sync(preview=False)["files"][0]["status"], "unchanged")
         self.assertEqual(self.transfer.call_args.kwargs["etag"], '"v1"')
 
+    def test_only_complete_scans_report_missing_downloads(self):
+        path = self.sync(preview=False)["files"][0]["path"]
+        self.listings = [{"warnings": ["partial"], "materials": []}, listing()]
+        self.assertEqual(self.sync(refresh=True)["no_longer_listed"], [])
+        self.assertEqual(self.sync(refresh=True, week=1)["no_longer_listed"], [])
+        self.assertEqual(self.sync()["no_longer_listed"], [path])
+        self.assertTrue(Path(path).exists())
+
     def test_failure_isolated_and_selection_restricted(self):
         other = URL + "2"
         self.listings = [listing(item(), item(url=other))]
