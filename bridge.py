@@ -153,7 +153,7 @@ class RequestHandler(socketserver.StreamRequestHandler):
             except ValueError:
                 self.wfile.write(b'{"error":"The Moodle bridge request is invalid."}\n')
                 return
-            if not isinstance(request, dict) or request.get("op") not in {"courses", "materials", "download", "mobile_service"}:
+            if not isinstance(request, dict) or request.get("op") not in {"courses", "materials", "download", "mobile_service", "assessments"}:
                 self.wfile.write(b'{"error":"Unknown Moodle bridge operation."}\n')
                 return
             for reply in self.server.port.request(request):

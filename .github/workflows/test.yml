@@ -1,0 +1,26 @@
+name: Moodle tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: astral-sh/setup-uv@v6
+      - name: Test locked Python environment
+        run: |
+          uv venv --python 3.12
+          uv export --locked --script server.py -o "$RUNNER_TEMP/requirements.txt"
+          uv pip install -r "$RUNNER_TEMP/requirements.txt"
+          .venv/bin/python -m unittest discover -s tests
+          uv run --locked --no-project --script server.py --list-tools
+      - name: Test parser and worker
+        run: |
+          npm ci --ignore-scripts
+          npm test

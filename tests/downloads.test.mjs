@@ -92,3 +92,11 @@ test('retains Chrome error codes without echoing query parameters', async () => 
   assert.match(result[0].error, /forcedownload=1/);
   assert.doesNotMatch(result[0].error, /X-Amz-Signature=/);
 });
+
+test('matching strong entity tag stops the transfer before sending file data', async () => {
+  globalThis.fetch = async () => response(file, '%PDF', {etag: '"abc"'});
+  replies = [];
+  receive({ id: 'reuse', op: 'download', args: { url: file, etag: '"abc"' } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(replies, [{id: 'reuse', done: true, unchanged: true}]);
+});

@@ -1,3 +1,4 @@
+import { checkpoint, restore } from "./checkpoints.js";
 import { fileUrl, localUrl, MAX_FILE_BYTES, moduleRoute, ORIGIN, positiveInt, signedStorageUrl, viewUrl } from "./routes.js";
 
 const HOST = "com.ucl_moodle.codex";
@@ -113,6 +114,11 @@ function sessionKey(html) {
   return html.match(/["']?sesskey["']?\s*:\s*["']([a-z0-9]+)["']/i)?.[1];
 }
 
+async function fingerprint(value) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), (n) => n.toString(16).padStart(2, "0")).join("");
+}
+
 async function courses(signal) {
   const { html } = await page(ORIGIN + "/my/courses.php", signal);
   const sesskey = sessionKey(html);
@@ -124,12 +130,16 @@ async function courses(signal) {
   if (!Array.isArray(data?.courses)) {
     throw new Error("Moodle did not return your course list. Reopen My courses in Chrome and retry.");
   }
-  return data.courses.filter((course) => positiveInt(course.id)).map((course) => ({
+  const enrolled = data.courses.filter((course) => positiveInt(course.id)).map((course) => ({
     id: Number(course.id),
     name: course.fullname,
     code: course.shortname,
     url: ORIGIN + "/course/view.php?id=" + course.id,
   }));
+  const user = html.match(/\bM\.cfg\s*=\s*\{[^;]*?["']userid["']\s*:\s*["']?(\d+)/i)?.[1]
+    || html.match(/<body\b[^>]*\buser-(\d+)\b/i)?.[1];
+  const account = positiveInt(user) ? await fingerprint(ORIGIN + "/user/" + user) : null;
+  return { courses: enrolled, account, session: await fingerprint([ORIGIN, account, sesskey].join("|")) };
 }
 
 async function mobileService(signal) {
@@ -251,23 +261,25 @@ async function courseIndex(courseId, signal, sesskey) {
     }
     // The index supplies the activity list. HTML still supplies inline file links in deep scans.
     const sectionUrls = state.section.map((section) => courseSectionUrl(section.sectionurl, courseId)).filter(Boolean);
-    return materials.size ? { materials, sectionUrls } : null;
+    return materials.size ? { materials, sectionUrls, ids: new Set(sections.keys()) } : null;
   } catch {
     return null;
   }
 }
 
-function deepScan(courseId, sesskey, restart) {
+async function deepScan(courseId, sesskey, restart) {
   if (!sesskey) return null;
   const now = Date.now();
+  const session = await fingerprint(ORIGIN + "|" + sesskey);
   for (const [id, scan] of DEEP_SCANS) {
-    if (scan.sesskey !== sesskey || scan.expires <= now) DEEP_SCANS.delete(id);
+    if (scan.session !== session || scan.expires <= now) DEEP_SCANS.delete(id);
   }
   const id = Number(courseId);
-  const existing = restart ? null : DEEP_SCANS.get(id);
+  const memory = restart ? null : DEEP_SCANS.get(id);
+  const existing = memory ?? await restore(id, session, restart).catch(() => null);
   DEEP_SCANS.delete(id);
   if (DEEP_SCANS.size >= MAX_DEEP_SCANS) DEEP_SCANS.delete(DEEP_SCANS.keys().next().value);
-  const scan = existing ?? { sesskey, expires: now + DEEP_SCAN_LIFETIME_MS, pages: new Map(), found: new Map() };
+  const scan = existing ?? { session, expires: now + DEEP_SCAN_LIFETIME_MS, pages: new Map(), found: new Map() };
   DEEP_SCANS.set(id, scan);
   return scan;
 }
@@ -284,7 +296,11 @@ async function materials(courseId, deep, signal, targetFilename, restart) {
   const input = await page(main, requestSignal);
   const first = await parseWithTimeout(input, requestSignal);
   const sesskey = sessionKey(input.html);
-  const saved = deep ? deepScan(courseId, sesskey, restart) : null;
+  if (!deep && restart) {
+    DEEP_SCANS.delete(Number(courseId));
+    await checkpoint(Number(courseId), null).catch(() => {});
+  }
+  const saved = deep ? await deepScan(courseId, sesskey, restart) : null;
   const index = saved?.index ?? await courseIndex(courseId, signal, sesskey);
   if (saved && index) saved.index = index;
   const found = saved?.found ?? new Map();
@@ -297,10 +313,17 @@ async function materials(courseId, deep, signal, targetFilename, restart) {
   const failedPages = new Set();
   const retryPages = new Set();
   let sectionLimitReached = false;
+  let unverified = false;
 
   function addSections(urls) {
     for (const url of urls) {
       if (seenSections.has(url)) continue;
+      const section = new URL(url);
+      if (index && section.pathname === "/course/section.php" &&
+          !index.ids.has(Number(section.searchParams.get("id")))) {
+        unverified = true;
+        continue;
+      }
       if (sections.length >= MAX_COURSE_SECTIONS) {
         sectionLimitReached = true;
         break;
@@ -342,6 +365,7 @@ async function materials(courseId, deep, signal, targetFilename, restart) {
     }
     try {
       const detail = await readPage(url, scanSignal, cached?.retry ? PAGE_RETRY_TIMEOUT_MS : undefined);
+      delete detail.assessment;
       saved?.pages.set(url, { detail });
       retryPages.delete(url);
       return detail;
@@ -388,8 +412,13 @@ async function materials(courseId, deep, signal, targetFilename, restart) {
     await visit(batch, scanSignal, async (url) => {
       const detail = await scanPage(url);
       if (!detail) return;
+      if (detail.courseId && detail.courseId !== Number(courseId)) {
+        unverified = true;
+        return;
+      }
+      if (!index && url.includes("/course/section.php") && !detail.courseId) unverified = true;
       add(detail.materials);
-      addSections(detail.sections.filter((section) => section.startsWith(main + "&section=")));
+      addSections(detail.sections.map((link) => courseSectionUrl(link, courseId)).filter(Boolean));
     });
   }
 
@@ -402,11 +431,20 @@ async function materials(courseId, deep, signal, targetFilename, restart) {
       warnings: ["Found the requested filename. Use deep=True to check every activity for other copies."],
     };
   }
+  if (unverified) warnings.push("Could not verify every section against this course. Results may be partial.");
   if (failedPages.size) warnings.push(`Moodle did not load ${failedPages.size} linked pages. Results may be partial.`);
   if (sectionLimitReached) warnings.push(`The scan reached ${MAX_COURSE_SECTIONS} course sections. Results may be partial.`);
   if (saved && (signal.aborted || retryPages.size)) {
+    saved.expires = Date.now() + DEEP_SCAN_LIFETIME_MS;
+    await checkpoint(Number(courseId), saved).catch(() => {
+      warnings.push("Keep Chromium open to resume. The scan could not be saved on disk.");
+    });
     warnings.push("The attachment scan has more pages to check. Repeat the call without refresh to resume it.");
     return { materials: [...found.values()], warnings, scan_pending: true };
+  }
+  if (saved) {
+    DEEP_SCANS.delete(Number(courseId));
+    await checkpoint(Number(courseId), null).catch(() => {});
   }
   if (signal.aborted) warnings.push("The scan timed out. Results are partial.");
   return { materials: [...found.values()], warnings };
@@ -444,7 +482,27 @@ function resourceFiles(detail) {
   return [...new Set(detail.materials.filter((item) => item.kind === "file").map((item) => item.url))];
 }
 
-async function download(value, signal, send) {
+async function assessments(urls, signal) {
+  if (!Array.isArray(urls) || urls.length > 9) throw new Error("Choose up to nine assessments.");
+  const details = {};
+  await visit(urls, signal, async (value) => {
+    const raw = localUrl(value);
+    const view = raw && viewUrl(raw);
+    if (!view || !["assign", "quiz"].includes(moduleRoute(view))) throw new Error("Invalid assessment URL.");
+    try {
+      const detail = await readPage(view.href, signal);
+      if (!detail.assessment) throw new Error("Assessment information unavailable.");
+      details[value] = {
+        ...detail.assessment, attachments: detail.materials.filter((item) => item.kind === "file"),
+      };
+    } catch (error) {
+      details[value] = { warning: error.message };
+    }
+  });
+  return details;
+}
+
+async function download(value, signal, send, previousTag) {
   const url = localUrl(value);
   const view = url && viewUrl(url);
   const file = url && fileUrl(url);
@@ -464,7 +522,7 @@ async function download(value, signal, send) {
       linked = resourceFiles(await readPage(view.href, signal));
     }
     if (linked.length !== 1) throw new Error("Moodle returned a resource page. Choose its direct file link.");
-    return download(linked[0], signal, send);
+    return download(linked[0], signal, send, previousTag);
   }
   if (!(storage || (final && fileUrl(final))) || !response.body) {
     await response.body?.cancel();
@@ -478,7 +536,7 @@ async function download(value, signal, send) {
     await response.body.cancel();
     const linked = resourceFiles(await readPage(view.href, signal));
     if (linked.length !== 1) throw new Error("Moodle file storage did not provide a filename. Choose the direct file link.");
-    return download(linked[0], signal, send);
+    return download(linked[0], signal, send, previousTag);
   }
   if (!name) {
     const segment = sourceFile.pathname.split("/").at(-1);
@@ -495,7 +553,14 @@ async function download(value, signal, send) {
     await response.body.cancel();
     throw new Error("This file exceeds the 200 MiB download limit.");
   }
-  send({ file: { name, bytes } });
+  const tag = response.headers.get("etag");
+  const etag = tag && /^"[^"]{1,256}"$/.test(tag) ? tag : null;
+  if (etag && etag === previousTag) {
+    await response.body.cancel();
+    send({ done: true, unchanged: true });
+    return;
+  }
+  send({ file: { name, bytes, etag } });
   const reader = response.body.getReader();
   let total = 0;
   try {
@@ -519,15 +584,18 @@ async function download(value, signal, send) {
 async function handle(native, { id, op, args = {} }) {
   const control = new AbortController();
   ACTIVE.set(id, control);
-  const timer = setTimeout(() => control.abort(), op === "materials" && args.deep ? DEEP_SCAN_SLICE_MS : 75_000);
+  const maximum = op === "materials" && args.deep ? DEEP_SCAN_SLICE_MS : 75_000;
+  const budget = Number.isFinite(args.budget_ms) ? Math.min(maximum, Math.max(1, args.budget_ms)) : maximum;
+  const timer = setTimeout(() => control.abort(), budget);
   const send = (reply) => native.postMessage({ id, ...reply });
   try {
     if (op === "mobile_service") send({ result: await mobileService(control.signal) });
-    if (op === "courses") send({ result: await courses(control.signal) });
+    if (op === "courses") send({ result: await courses(pageSignal(control.signal, 20_000)) });
+    if (op === "assessments") send({ result: await assessments(args.urls, control.signal) });
     if (op === "materials") {
       send({ result: await materials(args.course_id, args.deep, control.signal, args.target_filename, args.restart_scan) });
     }
-    if (op === "download") await download(args.url, control.signal, send);
+    if (op === "download") await download(args.url, control.signal, send, args.etag);
   } catch (error) {
     try {
       send({ error: error instanceof Error ? error.message : "Moodle request failed." });

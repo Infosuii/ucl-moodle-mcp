@@ -60,7 +60,9 @@ def configure_timeout():
     write_atomically(config, contents, config.stat().st_mode & 0o777)
 
 
-def install(register_codex, browser="chrome"):
+def install(register_codex, browser="chrome", auto_chromium=False):
+    if auto_chromium and (browser != "chromium" or sys.platform != "linux"):
+        sys.exit("--auto-chromium requires --browser chromium on Linux.")
     manifest_path = native_manifest_path(browser)
     uv = shutil.which("uv")
     if not uv:
@@ -84,6 +86,11 @@ def install(register_codex, browser="chrome"):
         "allowed_origins": [extension_origin()],
     }
     write_atomically(manifest_path, json.dumps(manifest, indent=2) + "\n", 0o600)
+    flag = RUNTIME / "auto-chromium"
+    if auto_chromium:
+        write_atomically(flag, "enabled\n", 0o600)
+    else:
+        flag.unlink(missing_ok=True)
     server_command = [uv, "run", "--no-project", "--locked", "--script", str(PROJECT / "server.py")]
     if codex:
         subprocess.run(
@@ -102,5 +109,7 @@ if __name__ == "__main__":
     parser.add_argument("--codex", action="store_true", help="Also register the server with Codex.")
     parser.add_argument("--browser", choices=("chrome", "chromium"), default="chrome",
                         help="Browser to register the host for (default: chrome).")
+    parser.add_argument("--auto-chromium", action="store_true",
+                        help="Open Chromium for each tool call on Linux if closed, then close that instance.")
     args = parser.parse_args()
-    install(args.codex, args.browser)
+    install(args.codex, args.browser, args.auto_chromium)

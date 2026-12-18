@@ -235,3 +235,16 @@ test("a body that stalls after response headers gets the longer retry", { timeou
   assert.deepEqual(await run(), { materials: [{ ...resource, section: "" }], warnings: [] });
   assert.equal(timeouts.at(-1), 24_000);
 });
+
+test("nested section.php links reach files and reject another course", async (t) => {
+  const section = "https://moodle.ucl.ac.uk/course/section.php?id=";
+  const pages = new Map([
+    [course, { sections: [section+111], materials: [] }],
+    [section+111, { courseId: 17, sections: [section+222, section+333], materials: [] }],
+    [section+222, { courseId: 17, sections: [section+111], materials: [resource] }],
+    [section+333, { courseId: 18, sections: [], materials: [{...resource, url: resource.url+"9"}] }],
+  ]);
+  const { result } = await scan(t, pages, { deep: true });
+  assert.deepEqual(result.materials, [{...resource, section: ""}]);
+  assert.match(result.warnings[0], /verify/);
+});

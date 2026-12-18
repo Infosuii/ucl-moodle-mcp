@@ -16,7 +16,7 @@ export function positiveInt(value) {
 }
 
 export function moduleRoute(url) {
-  return url.pathname.match(/^\/mod\/(resource|folder|page|book|assign|url)\/view\.php$/)?.[1] ?? null;
+  return url.pathname.match(/^\/mod\/(resource|folder|page|book|assign|quiz|url)\/view\.php$/)?.[1] ?? null;
 }
 
 export function viewUrl(url) {

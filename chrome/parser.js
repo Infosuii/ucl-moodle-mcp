@@ -14,6 +14,27 @@ function sectionName(element) {
     || "";
 }
 
+function assessmentInfo(content) {
+  const intro = content.querySelector("#intro, .activity-description, [data-region='activity-description']");
+  const instructions = (intro?.textContent || "").replace(/\s+/g, " ").trim();
+  const dates = [];
+  for (const element of content.querySelectorAll(
+    "[data-region='activity-dates'] > div, .activity-dates > div, .submissionstatustable tr, .quizinfo p, .quizinfo div"
+  )) {
+    const text = element.textContent.replace(/\s+/g, " ").trim();
+    if (/^(due(?: date)?|opens?|closes?|cut.off date|the quiz will close|this quiz closed)\b/i.test(text)) {
+      dates.push(text.slice(0, 250));
+    }
+  }
+  const unique = [...new Set(dates)];
+  return {
+    instructions: instructions.slice(0, 4000),
+    instructions_truncated: instructions.length > 4000,
+    dates: unique,
+    deadline: unique.find((text) => /^(due|clos|the quiz will close|this quiz closed)/i.test(text)) || null,
+  };
+}
+
 export function parsePage(html, base) {
   // Template contents stay inert. No Moodle script, image or frame is loaded.
   const template = document.createElement("template");
@@ -89,10 +110,17 @@ export function parsePage(html, base) {
       if (file) found.push({ kind: "file", url: file.href });
     }
   }
-  const accessError = Boolean(root.querySelector(
-    "#notice .continuebutton, .moodle-exception-message, #page-enrol-index, #page-login-index",
+  // HTML template parsing drops the body element and its login/enrolment marker.
+  const body = html.match(/<body\b[^>]*>/i)?.[0] || "";
+  const course = body.match(/\bcourse-(\d+)\b/)?.[1];
+  const accessError = /\bid\s*=\s*["']?page-(login|enrol)-/i.test(body) || Boolean(root.querySelector(
+    "#notice .continuebutton, .moodle-exception-message, #page-enrol-index, #page-login-index, form#login input[type=password]",
   ));
-  return { sections: [...sections], chapters: [...chapters], materials: found, accessError };
+  return {
+    sections: [...sections], chapters: [...chapters], materials: found, accessError,
+    ...(course && { courseId: Number(course) }),
+    ...(["assign", "quiz"].includes(moduleRoute(baseUrl)) && { assessment: assessmentInfo(content) }),
+  };
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

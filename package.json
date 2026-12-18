@@ -1,0 +1,7 @@
+{
+  "name": "ucl-moodle-bridge-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {"test": "node --test tests/*.mjs"},
+  "devDependencies": {"jsdom": "31.3.0", "fake-indexeddb": "^6.2.4"}
+}
